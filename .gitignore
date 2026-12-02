@@ -1,0 +1,21 @@
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Local audit data never belongs in the repository
+*.db
+*.db-wal
+*.db-shm
+
+# Windows download markers that show up under WSL
+*:Zone.Identifier
+
+# Claude Code session state
+.claude/
+
+# Private notes that stay on this machine
+*-brief.md
