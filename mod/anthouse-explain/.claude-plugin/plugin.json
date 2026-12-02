@@ -1,0 +1,27 @@
+{
+  "name": "anthouse-explain",
+  "version": "0.1.0",
+  "description": "Explains each tool call that asks for permission in a side panel: why it is needed, what it does, and what approving allows. In Korean or English.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "command": {
+      "type": "string",
+      "title": "anthouse command",
+      "description": "The anthouse executable. Give the full path if it is not on PATH.",
+      "default": "anthouse"
+    },
+    "model": {
+      "type": "string",
+      "title": "Explainer model",
+      "description": "The model that writes the short explanations. A fast, small model is best.",
+      "default": "haiku"
+    },
+    "language": {
+      "type": "string",
+      "title": "Language",
+      "description": "Language of the panel and the explanations. auto follows the language you write in: Korean if your recent messages contain Hangul, English otherwise.",
+      "options": ["auto", "ko", "en"],
+      "default": "auto"
+    }
+  }
+}
