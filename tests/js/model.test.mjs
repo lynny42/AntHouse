@@ -113,15 +113,59 @@ test('default expansion opens the way to anything that needs a look', () => {
   assert.equal(model.flattenTree(roots, new Set()).length, roots.length);
 });
 
-test('call rows: empty calls only appear unfiltered, and trouble can sort first', () => {
+test('call rows: in order of time, and empty calls only appear unfiltered', () => {
   const f = model.defaultFilters();
   assert.deepEqual(model.callRows(data, f).map((r) => r.call.call_id), ['c1', 'c2', 'c3', 'c4']);
-  assert.deepEqual(model.callRows(data, f, true).map((r) => r.call.call_id), ['c2', 'c3', 'c1', 'c4']);
 
   f.verdicts = new Set(['out_of_scope']);
   const rows = model.callRows(data, f);
   assert.deepEqual(rows.map((r) => r.call.call_id), ['c2', 'c3']);
   assert.equal(rows[0].out, 1);
+});
+
+test('requests are counted as the at-a-glance page counts them', () => {
+  const f = model.defaultFilters();
+  // c2 has one action outside its explanation; c3 has one unexplained and one outside: both are
+  // "out of scope" requests, and no request is left with only an unexplained action.
+  assert.deepEqual(model.requestCounts(model.callRows(data, f)), { total: 4, out_of_scope: 2, unexplained: 0 });
+  // With out-of-scope actions filtered away, c3 is left with its unexplained one.
+  f.verdicts = new Set(['in_scope', 'unexplained']);
+  assert.deepEqual(model.requestCounts(model.callRows(data, f)), { total: 3, out_of_scope: 0, unexplained: 1 });
+});
+
+test('actions tied to no request are counted, kept apart, and can be listed', () => {
+  const seen = (id, callId, reason, verdict = 'in_scope') => ({
+    ...observation(id, callId, 200 + id, 'exec', 'command', `prog${id}`, verdict, reason),
+    source: 'os', platform: 'linux', detail: `prog${id} --flag`,
+  });
+  const withLoose = model.prepare({
+    ...payload,
+    observations: [...payload.observations, seen(7, null, 'os_helper'), seen(8, null, 'no_intent', 'unexplained'), seen(9, 'gone', 'os_helper')],
+  });
+  assert.deepEqual(withLoose.loose.map((o) => o.id), [7, 8, 9]); // no call, or a call that is not in the session
+  assert.equal(withLoose.observations.length, 9);
+  assert.equal(withLoose.callById.get('c1').observations.length, 2);
+  const f = model.defaultFilters();
+  assert.deepEqual(model.looseRows(withLoose, f).map((o) => o.id), [7, 8, 9]);
+  f.verdicts = new Set(['unexplained']);
+  assert.deepEqual(model.looseRows(withLoose, f).map((o) => o.id), [8]);
+  assert.deepEqual(data.loose, []);
+});
+
+test('"hide routine activity" hides every kind of ordinary action, and nothing flagged', () => {
+  const rows = ['baseline', 'routine', 'os_helper', 'matched', 'os_address'].map((reason, i) =>
+    observation(i, 'c1', i, 'read', 'project', `f${i}`, 'in_scope', reason),
+  );
+  rows.push(observation(9, 'c1', 9, 'read', 'project', 'f9', 'unexplained', 'no_intent'));
+  const f = { ...model.defaultFilters(), hideBaseline: true };
+  const shown = rows.map((o) => ({ ...o, t: 0 })).filter((o) => model.passes(o, f));
+  assert.deepEqual(shown.map((o) => o.reason), ['matched', 'os_address', 'no_intent']);
+});
+
+test('the risk on show is the explanation\'s, or what the input shows when there is none', () => {
+  assert.equal(model.riskOf({ intent: { risk: 'high' }, floor: { level: 'medium', reasons: [] } }), 'high');
+  assert.equal(model.riskOf({ intent: null, floor: { level: 'medium', reasons: ['network'] } }), 'medium');
+  assert.equal(model.riskOf({ intent: null, floor: null }), null);
 });
 
 test('durations read naturally', () => {
@@ -141,4 +185,48 @@ test('durations in English', () => {
   } finally {
     setLang('ko');
   }
+});
+
+test('an explanation is shown in the page language where a translation is on record', () => {
+  const written = {
+    headline: '메모 파일을 읽으려고 함', goal: '내용을 확인하려고', enables: '바뀌는 것 없음', before: ['폴더를 살펴봄'],
+    risk: 'low', confidence: 'high', language: 'ko',
+    alt: { en: { headline: 'Wants to read the notes file', before: ['Looked at the folder'], missing: true } },
+  };
+  const made = model.prepare({
+    session: { cwd: '/p' },
+    calls: [{ call_id: 'c1', ts: '2026-12-01T05:00:00Z', intent: written, targets: [{ path_or_glob: 'notes.md', op: 'read', why: '메모', why_alt: { en: 'the notes' } }] }],
+    observations: [],
+    untranslated: { ko: 0, en: 1 },
+  });
+  const call = made.calls[0];
+
+  // The page starts in Korean: everything as it was written.
+  assert.equal(call.intent.headline, '메모 파일을 읽으려고 함');
+  assert.equal(call.intent.isTranslated, false);
+  assert.equal(call.targets[0].why, '메모');
+  assert.equal(made.waiting, 0);
+
+  model.localise(made, 'en');
+  assert.equal(call.intent.headline, 'Wants to read the notes file');
+  assert.deepEqual(call.intent.before, ['Looked at the folder']);
+  // A sentence with no translation yet stays as written, and the explanation says so.
+  assert.equal(call.intent.goal, '내용을 확인하려고');
+  assert.equal(call.intent.isTranslated, true);
+  assert.equal(call.intent.isMissing, true);
+  assert.equal(call.targets[0].why, 'the notes');
+  assert.equal(made.waiting, 1);
+  // The original is kept for anything that reads a sentence for its meaning, and codes never change.
+  assert.equal(call.intent.written.enables, '바뀌는 것 없음');
+  assert.equal(call.intent.risk, 'low');
+
+  // Going back gives the original again, however often the language changes.
+  model.localise(made, 'ko');
+  model.localise(made, 'en');
+  model.localise(made, 'ko');
+  assert.equal(call.intent.headline, '메모 파일을 읽으려고 함');
+  assert.equal(call.intent.written, written);
+  assert.equal(call.targets[0].why, '메모');
+  // What the server sent is not written over.
+  assert.equal(written.headline, '메모 파일을 읽으려고 함');
 });

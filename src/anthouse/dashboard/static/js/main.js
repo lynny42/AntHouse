@@ -1,6 +1,7 @@
 import { AuthError, get, takeToken } from './api.js';
 import * as model from './model.js';
-import { locale, num, opLabel, t, verdictLabel } from './strings.js';
+import { getLang, locale, num, opLabel, t, verdictLabel } from './strings.js';
+import { LOOSE } from './views/list.js';
 import { initLang } from './lang.js';
 import { createTooltip, el, opChip, verdictKey } from './dom.js';
 import { createHistogram } from './views/histogram.js';
@@ -15,8 +16,7 @@ const state = {
   notice: null, // dictionary key of the notice on show
   data: null,
   filters: model.defaultFilters(),
-  selectedCall: null,
-  poiFirst: false,
+  selectedCall: null, // a call id, or LOOSE for the actions tied to no request
   expanded: null, // null = follow the default for the current view
   expandedByUser: false,
 };
@@ -27,9 +27,9 @@ initLang(relabel);
 const tooltip = createTooltip($('tooltip'));
 const callCache = new Map();
 
-function notice(key) {
+function notice(key, vars = {}) {
   state.notice = key ?? null;
-  $('notice').textContent = key ? t(key) : '';
+  $('notice').textContent = key ? t(key, vars) : '';
   $('notice').hidden = !key;
 }
 
@@ -134,14 +134,21 @@ function tile(label, value, key, note) {
   ]);
 }
 
-function renderTiles(callCount, counts) {
-  const scope = model.isNarrowed(state.filters) || state.filters.range ? t('an.tile.scope.filtered') : t('an.tile.scope.all');
-  $('tiles').replaceChildren(
-    tile(t('an.tile.calls'), callCount, null, scope),
-    tile(t('an.tile.actions'), counts.total, null, scope),
-    tile(verdictLabel('out_of_scope'), counts.out_of_scope, 'out_of_scope', t('an.tile.out')),
-    tile(verdictLabel('unexplained'), counts.unexplained, 'unexplained', t('an.tile.unexplained')),
-  );
+// Requests are the unit, as on the at-a-glance page, so the two pages give the
+// same numbers for the same session. The actions behind them are in the note.
+function renderTiles(requests, actions, loose) {
+  const scope = model.isNarrowed(state.filters) || state.filters.range ? 'an.tile.of.filtered' : 'an.tile.of.all';
+  const note = (n) => `${t(scope, { n: num(requests.total) })} · ${t('an.tile.actions', { n: num(n) })}`;
+  $('tiles').replaceChildren(...[
+    tile(t('an.tile.out'), requests.out_of_scope, 'out_of_scope', note(actions.out_of_scope)),
+    tile(t('an.tile.unexplained'), requests.unexplained, 'unexplained', note(actions.unexplained)),
+    loose.length > 0 &&
+      el('button', { type: 'button', class: 'tile tile-button', on: { click: () => selectCall(LOOSE) } }, [
+        el('div', { class: 'tile-label', text: t('an.tile.loose') }),
+        el('div', { class: 'tile-value', text: num(loose.length) }),
+        el('div', { class: 'tile-note', text: t('an.tile.loose.note') }),
+      ]),
+  ].filter(Boolean));
 }
 
 // ---- render -------------------------------------------------------------------
@@ -159,13 +166,19 @@ function render() {
 
   const roots = model.buildTree(forTree, untouched);
   if (!state.expanded) state.expanded = model.defaultExpanded(roots);
-  const rows = model.callRows(data, f, state.poiFirst);
-  const selected = state.selectedCall ? data.callById.get(state.selectedCall) ?? null : null;
+  const rows = model.callRows(data, f);
+  const loose = model.looseRows(data, f);
+  const selected =
+    state.selectedCall === LOOSE
+      ? { loose: data.loose }
+      : state.selectedCall
+        ? data.callById.get(state.selectedCall) ?? null
+        : null;
 
-  renderTiles(rows.length, model.countVerdicts(visible));
+  renderTiles(model.requestCounts(rows), model.countVerdicts(visible), loose);
   histogram.render({ observations: forHistogram, extent: data.extent, range: f.range });
   tree.render({ roots, expanded: state.expanded, selected: f.path });
-  list.render({ rows, selectedId: state.selectedCall });
+  list.render({ rows, loose, selectedId: state.selectedCall });
   $('workspace').classList.toggle('has-detail', selected !== null);
   detail.render(selected);
   syncControls();
@@ -182,16 +195,17 @@ async function loadSession(sessionId) {
   state.expandedByUser = false;
   callCache.clear();
   $('session-meta').textContent = state.data.session.cwd;
-  notice(state.data.truncated ? 'notice.truncated.analyst' : state.data.session.source === 'demo' ? 'notice.demo' : null);
+  sessionNotice();
   render();
 }
 
 function sessionLabel(s) {
   const started = new Date(s.started_at).toLocaleString(locale());
   const folder = s.cwd.split('/').filter(Boolean).pop() ?? s.cwd;
+  // Requests, the same numbers the at-a-glance page opens with.
   const flags = [
-    s.out_of_scope > 0 ? `${verdictLabel('out_of_scope')} ${s.out_of_scope}` : null,
-    s.unexplained > 0 ? `${verdictLabel('unexplained')} ${s.unexplained}` : null,
+    s.out_of_scope > 0 ? t('an.session.out', { n: num(s.out_of_scope) }) : null,
+    s.unexplained > 0 ? t('an.session.unexplained', { n: num(s.unexplained) }) : null,
   ].filter(Boolean);
   return [started, folder, ...flags].join(' · ');
 }
@@ -204,10 +218,25 @@ function renderSessions() {
 }
 
 // The language changed: say everything again, keeping the filters and the open call.
+// What the page says about the session on show: one thing, the weightiest first.
+const SESSION_NOTICES = new Set(['notice.truncated.analyst', 'notice.demo', 'notice.untranslated']);
+
+function sessionNotice() {
+  const { data } = state;
+  if (data.truncated) notice('notice.truncated.analyst');
+  else if (data.session.source === 'demo') notice('notice.demo');
+  else if (data.waiting > 0) {
+    notice('notice.untranslated', { n: num(data.waiting), from: t(`lang.name.${getLang() === 'ko' ? 'en' : 'ko'}`) });
+  } else notice(null);
+}
+
 function relabel() {
   buildChips();
   renderSessions();
-  notice(state.notice);
+  // Explanations are shown in the page's language where a translation is on record.
+  if (state.data) model.localise(state.data);
+  if (state.data && (state.notice === null || SESSION_NOTICES.has(state.notice))) sessionNotice();
+  else notice(state.notice);
   render();
 }
 
@@ -231,7 +260,7 @@ async function start() {
     $('session-select').value = session.session_id;
     await loadSession(session.session_id);
     const call = wanted.get('call');
-    if (call && state.data.callById.has(call)) selectCall(call);
+    if (call && (state.data.callById.has(call) || (call === LOOSE && state.data.loose.length > 0))) selectCall(call);
   } catch (error) {
     notice(error instanceof AuthError ? 'notice.badToken' : 'notice.loadFailed');
   }
@@ -248,10 +277,6 @@ $('reset-filters').addEventListener('click', () => {
   state.filters = model.defaultFilters();
   state.expanded = null;
   state.expandedByUser = false;
-  render();
-});
-$('poi-first').addEventListener('change', (event) => {
-  state.poiFirst = event.target.checked;
   render();
 });
 document.addEventListener('keydown', (event) => {

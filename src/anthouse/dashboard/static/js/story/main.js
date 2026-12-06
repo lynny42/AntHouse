@@ -5,7 +5,7 @@
 
 import { AuthError, get, takeToken } from '../api.js';
 import * as model from '../model.js';
-import { explainLabel, locale, num, opLabel, t } from '../strings.js';
+import { explainLabel, getLang, languageNote, locale, num, opLabel, t } from '../strings.js';
 import { initLang } from '../lang.js';
 import { el } from '../dom.js';
 import { buildFindings, buildSteps, changesNothing, describe, describeNote, displayTarget, farthest, foldSteps, headline } from './findings.js';
@@ -57,9 +57,9 @@ const territory = createTerritory($('places'), {
   },
 });
 
-function notice(key) {
+function notice(key, vars = {}) {
   state.notice = key ?? null;
-  $('notice').textContent = key ? t(key) : '';
+  $('notice').textContent = key ? t(key, vars) : '';
   $('notice').hidden = !key;
 }
 
@@ -205,9 +205,12 @@ function flowBlock(call) {
       el('p', { class: 'note', text: explainLabel(call.explain_status) }),
     ]);
   }
-  const nothing = changesNothing(intent.enables);
+  // Whether approving changes nothing is read from the sentence as it was written, not from a translation.
+  const nothing = changesNothing((intent.written ?? intent).enables, call.observations);
+  const note = languageNote(intent);
   return el('div', {}, [
     el('div', { class: 'cap', text: t('flow.cap') }),
+    note && el('p', { class: 'lang-note', text: note.text, title: note.title || null }),
     el('ol', { class: 'flow' }, [
       intent.task && step('goal', t('flow.goal'), intent.task),
       ...(intent.before ?? []).map((text) => step('done', '', text)),
@@ -253,8 +256,12 @@ function actsBlock(call) {
               el('div', { class: 'act-what', title: o.target }, [
                 document.createTextNode(opLabel(o.op)),
                 el('code', { text: shortPath(displayTarget(o) === o.rel && o.root === 'project' ? o.target : displayTarget(o)) }),
+                o.source === 'os' && el('span', { class: 'act-tag', title: t('acts.os.title'), text: t('acts.os') }),
+                o.platform === 'windows' && el('span', { class: 'act-tag is-windows', text: t('acts.windows') }),
               ]),
               level !== 'ok' && el('div', { class: 'act-why', text: describe(o, call).text }),
+              // What the started program was told to do (secrets already masked when stored).
+              level !== 'ok' && o.detail && o.detail !== o.target && el('code', { class: 'act-args', text: o.detail, title: o.detail }),
             ]);
           }),
         ),
@@ -402,7 +409,7 @@ async function loadSession(sessionId) {
   state.path = null;
   state.expanded = null;
   state.tab = 'tree';
-  notice(state.data.truncated ? 'notice.truncated.story' : state.data.session.source === 'demo' ? 'notice.demo' : null);
+  sessionNotice();
   renderSummary();
   render();
 }
@@ -420,9 +427,24 @@ function renderSessions() {
 }
 
 // The language changed: say everything again, keeping what is being looked at.
+// What the page says about the session on show: one thing, the weightiest first.
+const SESSION_NOTICES = new Set(['notice.truncated.story', 'notice.demo', 'notice.untranslated']);
+
+function sessionNotice() {
+  const { data } = state;
+  if (data.truncated) notice('notice.truncated.story');
+  else if (data.session.source === 'demo') notice('notice.demo');
+  else if (data.waiting > 0) {
+    notice('notice.untranslated', { n: num(data.waiting), from: t(`lang.name.${getLang() === 'ko' ? 'en' : 'ko'}`) });
+  } else notice(null);
+}
+
 function relabel() {
   renderSessions();
-  notice(state.notice);
+  // Explanations are shown in the page's language where a translation is on record.
+  if (state.data) model.localise(state.data);
+  if (state.data && (state.notice === null || SESSION_NOTICES.has(state.notice))) sessionNotice();
+  else notice(state.notice);
   if (!state.data) return;
   derive();
   renderSummary();

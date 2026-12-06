@@ -28,7 +28,7 @@
   <section class="filters" aria-label="필터" data-i18n-aria-label="an.filters.aria">
     <div class="filter-group" id="filter-verdicts" role="group" aria-label="판정" data-i18n-aria-label="an.filters.verdicts"></div>
     <div class="filter-group" id="filter-ops" role="group" aria-label="작업 종류" data-i18n-aria-label="an.filters.ops"></div>
-    <label class="check" data-i18n="an.filters.hideBaseline"><input type="checkbox" id="hide-baseline"> 프로젝트 안 평소 읽기 숨기기</label>
+    <label class="check" data-i18n="an.filters.hideBaseline" data-i18n-title="an.filters.hideBaseline.title"><input type="checkbox" id="hide-baseline"> 평소 활동 숨기기</label>
     <input type="search" id="filter-text" class="search" placeholder="src/payments" aria-label="경로나 호스트로 찾기" data-i18n-aria-label="an.filters.find">
     <button type="button" id="reset-filters" data-i18n="an.filters.reset" hidden>필터 초기화</button>
   </section>
@@ -55,7 +55,6 @@
     <section class="card center" aria-labelledby="list-title">
       <div class="card-head">
         <h2 id="list-title" data-i18n="an.list.title">호출 순서</h2>
-        <label class="check" id="poi-first-label" data-i18n="an.list.poiFirst"><input type="checkbox" id="poi-first"> 범위 밖 먼저</label>
       </div>
       <div id="panel-list" class="call-list"></div>
     </section>
