@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import posixpath
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -27,6 +28,10 @@ REASON_ROUTINE = "routine"
 REASON_NO_INTENT = "no_intent"
 REASON_OP_MISMATCH = "op_mismatch"
 REASON_TARGET_NOT_EXPECTED = "target_not_expected"
+# Reasons that only OS-level observation gives.
+REASON_OS_HELPER = "os_helper"  # a program started by the command's own programs
+REASON_OS_UNLISTED = "os_unlisted"  # seen while the call ran; neither its input nor its explanation showed it
+REASON_OS_ADDRESS = "os_address"  # a connection known only by address, in a call that did name a host
 
 # Files that are never covered by the project-read baseline: reading them
 # always needs an explanation that names them.
@@ -106,7 +111,9 @@ def _split_host(value: str) -> tuple[str, str]:
 def host_matches(pattern: str, target: str) -> bool:
     pattern_host, pattern_port = _split_host(pattern)
     target_host, target_port = _split_host(target)
-    if not pattern_host or not fnmatch.fnmatchcase(target_host, pattern_host):
+    if not any(c.isalnum() for c in pattern_host):
+        return False  # "*" or "*.*" names no host: an explanation cannot cover every address there is
+    if not fnmatch.fnmatchcase(target_host, pattern_host):
         return False
     return not pattern_port or not target_port or pattern_port == target_port
 
@@ -118,6 +125,45 @@ def command_matches(pattern: str, target: str) -> bool:
     return fnmatch.fnmatchcase(posixpath.basename(target), posixpath.basename(words[0]))
 
 
+def is_sensitive(target: str, *, cwd: str, home: str) -> bool:
+    return any(paths.matches(p, target, cwd=cwd, home=home) for p in DEFAULT_SENSITIVE + SENSITIVE_ANYWHERE)
+
+
+def _names_too_much(pattern: str, *, cwd: str, home: str) -> bool:
+    """Whether an expected path is so wide that it says nothing: ``/``, the home folder, or above it.
+
+    The explanation is written by a model that reads text the agent chose. If
+    "everything under /" counted as naming a target, one such line would put
+    every later action in scope.
+    """
+    # Read as it will be matched: "**/../../**" is "everything two folders up".
+    full = paths.normalize(pattern, cwd=cwd, home=home)
+    if not paths.has_glob(full):
+        where = full
+    elif "**" in full or pattern.rstrip().endswith("/"):
+        fixed = re.split(r"[*?\[]", full, maxsplit=1)[0]
+        where = posixpath.normpath(fixed if fixed.endswith("/") else posixpath.dirname(fixed)) or "/"
+    else:
+        return False  # names within one folder, not everything beneath it
+    return where == "/" or paths.is_under(home, where)
+
+
+def _path_matches(pattern: str, target: str, *, cwd: str, home: str) -> bool:
+    if _names_too_much(pattern, cwd=cwd, home=home) or not paths.matches(pattern, target, cwd=cwd, home=home):
+        return False
+    if not is_sensitive(target, cwd=cwd, home=home):
+        return True
+    # A file that may hold keys is covered only by an explanation that points at it: its own
+    # path, a pattern for names in its own folder, or a folder that is itself such a place
+    # ("~/.ssh/"). "src/**" or the project folder does not say ".env".
+    full = paths.normalize(pattern, cwd=cwd, home=home)
+    if not paths.has_glob(full):
+        return full == target or is_sensitive(full, cwd=cwd, home=home)
+    if "**" in full or pattern.rstrip().endswith("/"):
+        return False
+    return not paths.has_glob(posixpath.dirname(full))
+
+
 def target_matches(expected: Expected, obs: Observed, *, cwd: str, home: str) -> bool:
     if obs.kind == "host":
         return expected.op == "network" and host_matches(expected.path_or_glob, obs.target)
@@ -125,7 +171,7 @@ def target_matches(expected: Expected, obs: Observed, *, cwd: str, home: str) ->
         return expected.op == "exec" and command_matches(expected.path_or_glob, obs.target)
     if expected.op == "network":
         return False
-    return paths.matches(expected.path_or_glob, obs.target, cwd=cwd, home=home)
+    return _path_matches(expected.path_or_glob, obs.target, cwd=cwd, home=home)
 
 
 def _in_baseline(obs: Observed, baseline: Baseline, *, cwd: str, home: str) -> bool:
@@ -191,3 +237,45 @@ def judge(
     if on_target:
         return Verdict(OUT_OF_SCOPE, REASON_OP_MISMATCH)
     return Verdict(OUT_OF_SCOPE, REASON_TARGET_NOT_EXPECTED)
+
+
+def judge_os(
+    obs: Observed,
+    expected: Sequence[Expected] | None,
+    *,
+    cwd: str,
+    home: str,
+    asked: bool = True,
+    notable: bool = False,
+    by_address: bool = False,
+    named_network: bool = False,
+) -> Verdict:
+    """Classify something a call's processes did that its own input did not show.
+
+    Explaining a command explains the programs written in it, not whatever those
+    programs go on to start. Most of that is plumbing (a test runner starting an
+    interpreter), so a started program is only held against the explanation when
+    it is ``notable``: one that reaches the network, raises its rights, or runs
+    on the Windows side.
+
+    ``by_address`` marks a connection seen as a bare address. Names and addresses
+    cannot be matched without asking the network, which this tool does not do:
+    when the call named some host (``named_network``) the connection is let
+    through with a reason that says so, and otherwise it is judged as unlisted.
+    """
+    if obs.kind == "command":
+        if not notable:
+            return Verdict(IN_SCOPE, REASON_OS_HELPER)
+        if any(e.op == "exec" and command_matches(e.path_or_glob, obs.target) for e in expected or ()):
+            return Verdict(IN_SCOPE, REASON_MATCHED)
+    elif obs.kind == "host" and by_address:
+        if named_network:
+            return Verdict(IN_SCOPE, REASON_OS_ADDRESS)
+    else:
+        verdict = judge(obs, expected, cwd=cwd, home=home, asked=asked)
+        if verdict.reason == REASON_TARGET_NOT_EXPECTED:
+            return Verdict(OUT_OF_SCOPE, REASON_OS_UNLISTED)
+        return verdict
+    if expected is None:
+        return Verdict(UNEXPLAINED, REASON_NO_INTENT)
+    return Verdict(OUT_OF_SCOPE, REASON_OS_UNLISTED)

@@ -46,6 +46,7 @@ FLOOR_REASON = {
         "uploads_file": "파일을 외부로 보냅니다.",
         "destructive_system": "시스템 수준의 되돌리기 어려운 변경입니다.",
         "installs_code": "외부에서 코드를 내려받아 설치합니다.",
+        "unreadable": "입력을 읽지 못해 무엇을 하는지 확인하지 못했습니다.",
     },
     "en": {
         "sensitive_path": "Touches a path that may hold keys or credentials.",
@@ -59,6 +60,7 @@ FLOOR_REASON = {
         "uploads_file": "Sends a file to an outside address.",
         "destructive_system": "A system-level change that is hard to undo.",
         "installs_code": "Downloads and installs code from outside.",
+        "unreadable": "The input could not be read, so what it does was not checked.",
     },
 }
 # What the prompt asks the model to write when approving changes nothing. The

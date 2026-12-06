@@ -74,3 +74,14 @@ def test_regex_metacharacters_in_names_are_literal():
 )
 def test_locate(target, kind, expected):
     assert paths.locate(target, kind, cwd=CWD, home=HOME) == expected
+
+
+def test_a_pattern_that_would_take_seconds_or_is_not_valid_matches_nothing():
+    import time
+
+    began = time.monotonic()
+    assert not paths.matches("/" + "**a" * 20 + "c", "/" + "a" * 60, cwd="/p", home="/h")
+    assert not paths.matches("/x/" + "*a" * 40 + "c", "/x/" + "a" * 60, cwd="/p", home="/h")
+    assert time.monotonic() - began < 0.5
+    assert not paths.matches("/x/[z-a]", "/x/b", cwd="/p", home="/h")
+    assert paths.matches("/x/****/b", "/x/y/z/b", cwd="/p", home="/h")  # a run of stars reads as "**"

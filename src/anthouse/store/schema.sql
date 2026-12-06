@@ -1,4 +1,4 @@
--- anthouse audit store, schema version 3.
+-- anthouse audit store, schema version 4.
 --
 -- Only metadata is stored: paths, operation kinds, timestamps, hashes.
 -- File contents and unmasked secrets must never be written here.
@@ -9,7 +9,11 @@ CREATE TABLE sessions (
     home         TEXT NOT NULL,
     started_at   TEXT NOT NULL,                 -- ISO-8601, UTC
     last_seen_at TEXT NOT NULL,
-    source       TEXT NOT NULL DEFAULT 'hook' CHECK (source IN ('hook', 'demo'))
+    source       TEXT NOT NULL DEFAULT 'hook' CHECK (source IN ('hook', 'demo')),
+    -- The agent's own process, as last seen by a hook: OS-level observation
+    -- follows what this process starts. The start time guards against a reused pid.
+    agent_pid    INTEGER,
+    agent_start  INTEGER
 );
 
 -- One row per tool call the agent asked for ("request").
@@ -25,7 +29,12 @@ CREATE TABLE calls (
     explain_status   TEXT NOT NULL DEFAULT 'none'
                      CHECK (explain_status IN ('ok', 'timeout', 'error', 'skipped', 'none')),
     outcome          TEXT CHECK (outcome IN ('success', 'failure')),
-    duration_ms      INTEGER
+    duration_ms      INTEGER,
+    ended_at         TEXT,                      -- when the call was seen to finish
+    first_reading    TEXT,                      -- what the whole input showed (targets and risk floor, no
+                                                -- contents), kept only when the stored input was shortened
+    risk_floor       TEXT,                      -- low | medium | high: the risk the input itself shows, no model
+    risk_reasons     TEXT                       -- JSON list of reason codes for that level
 );
 CREATE INDEX calls_session_ts ON calls(session_id, ts);
 
@@ -43,7 +52,32 @@ CREATE TABLE intents (
     risk                 TEXT NOT NULL CHECK (risk IN ('low', 'medium', 'high')),
     risk_reason          TEXT NOT NULL DEFAULT '',
     explainer_model      TEXT NOT NULL,
-    explainer_confidence TEXT NOT NULL CHECK (explainer_confidence IN ('low', 'medium', 'high'))
+    explainer_confidence TEXT NOT NULL CHECK (explainer_confidence IN ('low', 'medium', 'high')),
+    input_tokens         INTEGER,                   -- what writing it cost, when the caller was told
+    output_tokens        INTEGER
+);
+
+-- A stored sentence of an explanation in the other language, by the hash of the sentence it
+-- translates. Read-only text for the dashboard: no verdict, target or risk level comes from here.
+CREATE TABLE translations (
+    source_sha TEXT NOT NULL,
+    language   TEXT NOT NULL CHECK (language IN ('ko', 'en')),
+    text       TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (source_sha, language)
+);
+
+-- One row per answered translation request: what it was for and what it cost.
+CREATE TABLE translation_runs (
+    id            INTEGER PRIMARY KEY,
+    session_id    TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    language      TEXT NOT NULL,
+    sentences     INTEGER NOT NULL,
+    model         TEXT NOT NULL,
+    input_tokens  INTEGER,
+    output_tokens INTEGER
 );
 
 CREATE TABLE intent_targets (
@@ -69,7 +103,9 @@ CREATE TABLE observations (
     pid            INTEGER,
     success        INTEGER NOT NULL DEFAULT 1,
     verdict        TEXT NOT NULL CHECK (verdict IN ('in_scope', 'out_of_scope', 'unexplained')),
-    verdict_reason TEXT NOT NULL
+    verdict_reason TEXT NOT NULL,
+    platform       TEXT NOT NULL DEFAULT '',    -- for OS-level rows: 'linux' or 'windows'
+    detail         TEXT NOT NULL DEFAULT ''     -- for OS-level rows: the started program's arguments, masked
 );
 CREATE INDEX observations_session_ts ON observations(session_id, ts);
 CREATE INDEX observations_call ON observations(call_id);

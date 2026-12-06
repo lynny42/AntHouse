@@ -74,6 +74,9 @@ def _dashboard(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+        # The pages are served from a read-only connection, which cannot bring an older store up
+        # to date. Do that first, so a store written by an earlier version opens.
+        db.connect(db_path).close()
 
     port = args.port or _free_port()
     # A background launch hands the token over through the environment.
@@ -130,6 +133,26 @@ def _stop(args: argparse.Namespace) -> int:
     return 0
 
 
+def _watch(args: argparse.Namespace) -> int:
+    if not sys.platform.startswith("linux"):
+        print("anthouse watch runs on Linux, including WSL on Windows.", file=sys.stderr)
+        return 1
+    from .oswatch import watch
+
+    stats = watch.run(
+        args.db or db.default_db_path(), seconds=args.seconds, windows=not args.no_windows, quiet=args.quiet
+    )
+    print(
+        f"\nSeen: {stats['programs']} programs, {stats['connections']} connections. "
+        f"Stored {stats['stored']} rows that the calls' own input did not show.\n"
+        f"Commands tied to a call: {stats['tied by text']} by their text, {stats['tied by time']} by time alone; "
+        f"{stats['not tied']} not tied.\n"
+        f"Looked {stats['looks']} times; the longest gap between two looks was {stats['longest gap ms']} ms "
+        f"({stats['gaps over 20 ms']} gaps over 20 ms)."
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="anthouse", description=__doc__)
     parser.add_argument("--version", action="version", version=f"anthouse {__version__}")
@@ -154,10 +177,22 @@ def main(argv: list[str] | None = None) -> int:
         ("observe", "record what a finished call did"),
         ("open-dashboard", "start the dashboard in the background if needed and open it in a browser"),
         ("rejudge", "derive all recorded observations again with the current rules"),
+        ("translate-plan", "say how much of a session's explanations is only in the other language"),
+        ("translate-prepare", "build the next requests for a session's untranslated sentences"),
+        ("translate-store", "check and store a model's translations"),
     ):
         step = commands.add_parser(name, help=f"{text} (JSON on stdin)")
         step.add_argument("--db", type=Path, help="audit store to write (default: the user store)")
         step.set_defaults(run=_step)
+
+    watch = commands.add_parser(
+        "watch", help="follow what the agent's processes do at OS level and record it (runs until Ctrl+C)"
+    )
+    watch.add_argument("--db", type=Path, help="audit store to write (default: the user store)")
+    watch.add_argument("--seconds", type=float, default=0, help="stop after this long (default: until Ctrl+C)")
+    watch.add_argument("--no-windows", action="store_true", help="on WSL, do not start the Windows-side probe")
+    watch.add_argument("--quiet", action="store_true", help="do not print each thing seen")
+    watch.set_defaults(run=_watch)
 
     stop = commands.add_parser("stop-dashboard", help="stop the dashboard started in the background")
     stop.set_defaults(run=_stop)

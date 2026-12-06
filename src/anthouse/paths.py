@@ -13,6 +13,9 @@ import re
 from functools import lru_cache
 
 _GLOB_CHARS = frozenset("*?[")
+MAX_DEEP_WILDCARDS = 3  # "**" per pattern; real ones use one or two
+MAX_WILDCARDS = 8  # "*" characters per pattern
+_NEVER = re.compile(r"(?!)")
 
 
 def has_glob(pattern: str) -> bool:
@@ -41,6 +44,12 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
     ``*`` and ``?`` stay inside one path segment, ``**`` crosses segments,
     and a trailing ``/**`` also matches the directory itself.
     """
+    # Patterns are written by a model: one with many "**" makes matching take
+    # seconds, and "[z-a]" is not a valid set. Runs of stars are one "**", and a
+    # pattern that still cannot be used matches nothing.
+    pattern = re.sub(r"\*{3,}", "**", pattern)
+    if pattern.count("**") > MAX_DEEP_WILDCARDS or pattern.count("*") > MAX_WILDCARDS:
+        return _NEVER
     out: list[str] = []
     i, n = 0, len(pattern)
     while i < n:
@@ -75,7 +84,10 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
         else:
             out.append(re.escape(c))
         i += 1
-    return re.compile("".join(out))
+    try:
+        return re.compile("".join(out))
+    except re.error:
+        return _NEVER
 
 
 def matches(pattern: str, target: str, *, cwd: str, home: str) -> bool:

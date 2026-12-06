@@ -12,7 +12,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import quote
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 7
 
 # Steps that bring an older store up to date, keyed by the version they start from.
 _UPGRADES = {
@@ -20,6 +20,30 @@ _UPGRADES = {
     2: (
         "ALTER TABLE intents ADD COLUMN task TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE intents ADD COLUMN before_steps TEXT NOT NULL DEFAULT '[]'",
+    ),
+    3: (
+        "ALTER TABLE sessions ADD COLUMN agent_pid INTEGER",
+        "ALTER TABLE sessions ADD COLUMN agent_start INTEGER",
+        "ALTER TABLE calls ADD COLUMN ended_at TEXT",
+        "ALTER TABLE observations ADD COLUMN platform TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE observations ADD COLUMN detail TEXT NOT NULL DEFAULT ''",
+    ),
+    4: ("ALTER TABLE calls ADD COLUMN first_reading TEXT",),
+    5: (
+        "ALTER TABLE calls ADD COLUMN risk_floor TEXT",
+        "ALTER TABLE calls ADD COLUMN risk_reasons TEXT",
+    ),
+    6: (
+        "ALTER TABLE intents ADD COLUMN input_tokens INTEGER",
+        "ALTER TABLE intents ADD COLUMN output_tokens INTEGER",
+        """CREATE TABLE translations (
+            source_sha TEXT NOT NULL, language TEXT NOT NULL CHECK (language IN ('ko', 'en')),
+            text TEXT NOT NULL, model TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (source_sha, language))""",
+        """CREATE TABLE translation_runs (
+            id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, created_at TEXT NOT NULL,
+            language TEXT NOT NULL, sentences INTEGER NOT NULL, model TEXT NOT NULL,
+            input_tokens INTEGER, output_tokens INTEGER)""",
     ),
 }
 
@@ -89,14 +113,20 @@ def upsert_session(
     home: str,
     ts: str,
     source: str = "hook",
+    agent: tuple[int, int] | None = None,
 ) -> None:
+    """``agent`` is the (pid, start time) of the agent's process when the caller knows it."""
+    pid, start = agent or (None, None)
     conn.execute(
         """
-        INSERT INTO sessions (session_id, cwd, home, started_at, last_seen_at, source)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET last_seen_at = excluded.last_seen_at
+        INSERT INTO sessions (session_id, cwd, home, started_at, last_seen_at, source, agent_pid, agent_start)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+            last_seen_at = excluded.last_seen_at,
+            agent_pid = COALESCE(excluded.agent_pid, sessions.agent_pid),
+            agent_start = COALESCE(excluded.agent_start, sessions.agent_start)
         """,
-        (session_id, cwd, home, ts, ts, source),
+        (session_id, cwd, home, ts, ts, source, pid, start),
     )
 
 
@@ -145,18 +175,22 @@ def insert_intent(
     explainer_model: str,
     explainer_confidence: str,
     targets: list[tuple[str, str, str]],
+    tokens: tuple[int | None, int | None] = (None, None),
 ) -> None:
-    """Store an explanation. ``targets`` is a list of (path_or_glob, op, why)."""
+    """Store an explanation. ``targets`` is a list of (path_or_glob, op, why).
+
+    ``tokens`` is what writing it cost, (input, output), when the caller was told.
+    """
     conn.execute(
         """
         INSERT INTO intents (call_id, created_at, headline, task, before_steps, goal, action_summary,
                              enables, future_use, risk, risk_reason, explainer_model,
-                             explainer_confidence)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             explainer_confidence, input_tokens, output_tokens)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             call_id, created_at, headline, task, before_steps, goal, action_summary, enables, future_use, risk,
-            risk_reason, explainer_model, explainer_confidence,
+            risk_reason, explainer_model, explainer_confidence, tokens[0], tokens[1],
         ),
     )
     conn.executemany(
@@ -179,15 +213,17 @@ def insert_observation(
     source: str = "hook",
     pid: int | None = None,
     success: bool = True,
+    platform: str = "",
+    detail: str = "",
 ) -> None:
     conn.execute(
         """
         INSERT INTO observations (session_id, call_id, ts, source, op, target, target_kind,
-                                  pid, success, verdict, verdict_reason)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  pid, success, verdict, verdict_reason, platform, detail)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             session_id, call_id, ts, source, op, target, target_kind,
-            pid, int(success), verdict, verdict_reason,
+            pid, int(success), verdict, verdict_reason, platform, detail,
         ),
     )

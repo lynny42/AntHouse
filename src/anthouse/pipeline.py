@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import compare, explain, redact, static
+from . import compare, explain, redact, static, translate
 from .store import db
 
 # Calls worth explaining: the ones that change things or reach outside.
@@ -41,8 +41,11 @@ def _home() -> str:
     return os.path.expanduser("~")
 
 
+OWN_TOOLS = "mcp__anthouse-explain__"  # this tool's own self-check: explaining it spends a model call on nothing
+
+
 def wants_explanation(tool: str) -> bool:
-    return tool in EXPLAINED_TOOLS or tool.startswith("mcp__")
+    return tool in EXPLAINED_TOOLS or (tool.startswith("mcp__") and not tool.startswith(OWN_TOOLS))
 
 
 def _record_call(conn: sqlite3.Connection, payload: dict[str, Any], *, explain_status: str) -> dict[str, Any]:
@@ -53,7 +56,7 @@ def _record_call(conn: sqlite3.Connection, payload: dict[str, Any], *, explain_s
     masked = redact.mask_tool_input(payload.get("input") or {})
     raw = json.dumps(masked, ensure_ascii=False, sort_keys=True)
     ts = now()
-    db.upsert_session(conn, session_id=session_id, cwd=cwd, home=_home(), ts=ts)
+    db.upsert_session(conn, session_id=session_id, cwd=cwd, home=_home(), ts=ts, agent=_agent(payload))
     conn.execute(
         """
         INSERT OR IGNORE INTO calls (call_id, session_id, ts, tool, raw_input_masked, input_hash,
@@ -69,8 +72,62 @@ def _record_call(conn: sqlite3.Connection, payload: dict[str, Any], *, explain_s
     return {"cwd": cwd, "tool": tool, "masked": masked}
 
 
-def _actions(tool: str, tool_input: Any, cwd: str) -> list[static.Action]:
-    return static.extract(tool, tool_input, cwd=cwd, home=_home())
+def _agent(payload: dict[str, Any]) -> tuple[int, int] | None:
+    """The agent's process as (pid, start time), when the caller found it."""
+    agent = payload.get("agent")
+    if isinstance(agent, (list, tuple)) and len(agent) == 2 and all(isinstance(n, int) for n in agent):
+        return (agent[0], agent[1])
+    return None
+
+
+Reading = tuple[list[static.Action], tuple[str, list[str]]]
+MAX_KEPT_ACTIONS = 500
+
+
+def _read(tool: str, tool_input: Any, *, cwd: str, home: str) -> Reading:
+    """What an input shows it will do, and the lowest risk that goes with it.
+
+    Never raises. The input is whatever the agent wrote; if some word of it
+    cannot be read, the call is still recorded and shown, at the highest
+    risk, rather than dropped: an input must not be able to switch this off.
+    """
+    try:
+        actions = static.extract(tool, tool_input, cwd=cwd, home=home)
+        return actions, static.risk_floor(tool, tool_input, actions, cwd=cwd, home=home)
+    except Exception:  # noqa: BLE001
+        return [], ("high", ["unreadable"])
+
+
+def _keep_floor(conn: sqlite3.Connection, call_id: str, floor: tuple[str, list[str]]) -> None:
+    """Store the risk the input itself shows, so the dashboard can say why without any model.
+
+    The first reading stands: it is made from the whole input when the call is asked or seen.
+    """
+    conn.execute(
+        "UPDATE calls SET risk_floor = ?, risk_reasons = ? WHERE call_id = ? AND risk_floor IS NULL",
+        (floor[0], json.dumps(floor[1]), call_id),
+    )
+
+
+def _keep_reading(conn: sqlite3.Connection, call_id: str, reading: Reading) -> None:
+    actions, (level, reasons) = reading
+    kept = {"floor": [level, reasons], "actions": [[a.op, a.target, a.kind] for a in actions[:MAX_KEPT_ACTIONS]]}
+    conn.execute(
+        "UPDATE calls SET first_reading = ? WHERE call_id = ? AND first_reading IS NULL",
+        (json.dumps(kept, ensure_ascii=False), call_id),
+    )
+
+
+def _kept_reading(text: str | None) -> Reading | None:
+    try:
+        kept = json.loads(text or "")
+        level, reasons = kept["floor"]
+        actions = [static.Action(str(op), str(target), str(kind)) for op, target, kind in kept["actions"]]
+    except (ValueError, TypeError, KeyError):
+        return None
+    if level not in static.LEVELS or not isinstance(reasons, list):
+        return None
+    return actions, (level, [str(r) for r in reasons])
 
 
 def _history(
@@ -112,11 +169,15 @@ def prepare(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]
     explainable = wants_explanation(tool)
     with conn:
         call = _record_call(conn, payload | {"prompted": True}, explain_status="none" if explainable else "skipped")
-    cwd = call["cwd"]
-    # The original input is used for the static read (it is not stored); the
-    # model only ever sees the masked copy.
-    actions = _actions(tool, payload.get("input") or {}, cwd)
-    floor = static.risk_floor(tool, payload.get("input") or {}, actions, cwd=cwd, home=_home())
+        cwd = call["cwd"]
+        # The original input is used for the static read (it is not stored); the
+        # model only ever sees the masked copy.
+        actions, floor = _read(tool, payload.get("input") or {}, cwd=cwd, home=_home())
+        _keep_floor(conn, str(payload["call_id"]), floor)
+        if redact.was_shortened(call["masked"]):
+            # The stored copy has lost its end, so it cannot be read again when the explanation
+            # arrives. What the whole input showed is kept: targets and reasons, no contents.
+            _keep_reading(conn, str(payload["call_id"]), (actions, floor))
     assessment = explain.assess(None, actions, floor, cwd=cwd, home=_home(), language=language)
     context = [
         {"role": str(m.get("role", "")), "text": redact.mask_text(str(m.get("text", "")))}
@@ -155,7 +216,7 @@ def _summary(tool: str, masked: Any) -> str:
 def _call_row(conn: sqlite3.Connection, call_id: str) -> sqlite3.Row | None:
     return conn.execute(
         """
-        SELECT c.call_id, c.tool, c.raw_input_masked, c.session_id, s.cwd, s.home
+        SELECT c.call_id, c.tool, c.raw_input_masked, c.first_reading, c.session_id, s.cwd, s.home
         FROM calls c JOIN sessions s ON s.session_id = c.session_id WHERE c.call_id = ?
         """,
         (call_id,),
@@ -172,8 +233,9 @@ def store_intent(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str,
     cwd, home, tool = row["cwd"], row["home"], row["tool"]
     masked = json.loads(row["raw_input_masked"])
     # Recomputed from the stored (masked) input: masking leaves paths and commands in place.
-    actions = static.extract(tool, masked, cwd=cwd, home=home)
-    floor = static.risk_floor(tool, masked, actions, cwd=cwd, home=home)
+    # A shortened input is the exception; for it the reading made from the whole input stands,
+    # so a long command cannot end up with a lower risk than it was first shown at.
+    actions, floor = _kept_reading(row["first_reading"]) or _read(tool, masked, cwd=cwd, home=home)
 
     intent, status = None, str(payload.get("status") or "ok")
     if status == "ok":
@@ -206,6 +268,7 @@ def store_intent(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str,
                 explainer_model=str(payload.get("model") or "unknown")[:80],
                 explainer_confidence=intent["explainer_confidence"],
                 targets=[(t["path_or_glob"], t["op"], t["why"]) for t in intent["expected_targets"]],
+                tokens=_usage(payload.get("usage")),
             )
         # A quick call can finish, and be observed, before its explanation
         # arrives. Judge what was observed again now that there is one.
@@ -226,6 +289,82 @@ def store_intent(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str,
     }
 
 
+def _usage(usage: Any) -> tuple[int | None, int | None]:
+    """(input, output) tokens of a model call as the caller reports them; input counts cached text too."""
+    if not isinstance(usage, dict):
+        return (None, None)
+
+    def count(*names: str) -> int | None:
+        values = [usage.get(n) for n in names]
+        numbers = [v for v in values if isinstance(v, int) and not isinstance(v, bool) and v >= 0]
+        return sum(numbers) if numbers else None
+
+    return count("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), count("output_tokens")
+
+
+# ---- the same explanations in the other language ---------------------------------------
+
+
+def translate_plan(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    """How much of a session's explanations is only in the other language, and what translating it would cost."""
+    return {"ok": True, "targets": translate.plan(conn, str(payload["session_id"]))}
+
+
+def translate_prepare(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    """Build the next requests for a session's untranslated sentences.
+
+    ``skip`` holds the sentences (by hash) a model already failed to give, so
+    they are not asked for again in the same run. Nothing is stored here.
+    """
+    target = explain.language(payload.get("language"))
+    skip = frozenset(str(s) for s in payload.get("skip") or [])
+    waiting = translate.pending(conn, str(payload["session_id"]), target, skip)
+    requests = []
+    for texts in translate.batches(waiting):
+        system, prompt = translate.build(texts, target)
+        requests.append({"ids": [translate.sha(t) for t in texts], "system": system, "prompt": prompt})
+    return {
+        "ok": True,
+        "language": target,
+        "remaining": len(waiting),
+        "max_tokens": translate.MAX_OUTPUT_TOKENS,
+        "requests": requests,
+    }
+
+
+def translate_store(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    """Check a model's translations and store the usable ones.
+
+    Only sentences that are in this session's explanations and were asked for
+    (``ids``) are accepted; the answer cannot add a translation for anything else.
+    """
+    target = explain.language(payload.get("language"))
+    session_id = str(payload["session_id"])
+    asked = [str(i) for i in payload.get("ids") or []]
+    by_sha = {translate.sha(t): t for t in translate.pending(conn, session_id, target)}
+    # In the order asked, so the answer's numbers line up; a sentence that is no longer waiting
+    # (translated meanwhile, or never this session's) leaves a gap that nothing can fill.
+    texts = [by_sha.get(i, "") for i in asked]
+    pairs = translate.parse(str(payload.get("text") or ""), texts, target)
+    model = str(payload.get("model") or "unknown")[:80]
+    used = _usage(payload.get("usage"))
+    with conn:
+        stored = translate.store(conn, target, pairs, model=model, at=now())
+        if payload.get("text"):
+            conn.execute(
+                "INSERT INTO translation_runs (session_id, created_at, language, sentences, model, input_tokens, "
+                "output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, now(), target, stored, model, used[0], used[1]),
+            )
+    return {
+        "ok": True,
+        "language": target,
+        "stored": stored,
+        "failed": [translate.sha(t) for t in texts if t and t not in pairs],
+        "remaining": len(by_sha) - stored,
+    }
+
+
 def observe(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
     """Record what a finished call did and judge it against its explanation."""
     call_id = str(payload["call_id"])
@@ -234,13 +373,15 @@ def observe(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]
         call = _record_call(
             conn, payload, explain_status="none" if wants_explanation(tool) else "skipped"
         )
-        if conn.execute("SELECT 1 FROM observations WHERE call_id = ? LIMIT 1", (call_id,)).fetchone():
+        if conn.execute(
+            "SELECT 1 FROM observations WHERE call_id = ? AND source = 'hook' LIMIT 1", (call_id,)
+        ).fetchone():
             return {"ok": True, "call_id": call_id, "recorded": 0}  # already observed
         cwd, home = call["cwd"], _home()
         success = not payload.get("is_error")
         conn.execute(
-            "UPDATE calls SET outcome = ?, duration_ms = ? WHERE call_id = ?",
-            ("success" if success else "failure", payload.get("duration_ms"), call_id),
+            "UPDATE calls SET outcome = ?, duration_ms = ?, ended_at = ? WHERE call_id = ?",
+            ("success" if success else "failure", payload.get("duration_ms"), now(), call_id),
         )
         has_intent = conn.execute("SELECT 1 FROM intents WHERE call_id = ?", (call_id,)).fetchone()
         expected = None
@@ -249,9 +390,10 @@ def observe(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]
                 compare.Expected(r["path_or_glob"], r["op"])
                 for r in conn.execute("SELECT path_or_glob, op FROM intent_targets WHERE call_id = ?", (call_id,))
             ]
-        actions = _actions(tool, payload.get("input") or {}, cwd)
+        actions, floor = _read(tool, payload.get("input") or {}, cwd=cwd, home=home)
+        flags = floor[1]
+        _keep_floor(conn, call_id, floor)
         asked = bool(conn.execute("SELECT prompted FROM calls WHERE call_id = ?", (call_id,)).fetchone()[0])
-        flags = static.risk_floor(tool, payload.get("input") or {}, actions, cwd=cwd, home=home)[1]
         ts = now()
         verdicts = []
         for action in actions:
@@ -276,6 +418,8 @@ def observe(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]
                 verdict_reason=verdict.reason,
                 success=success,
             )
+        # OS-level rows may already be there for a call that ran for a while.
+        _settle_os(conn, call_id, expected, cwd=cwd, home=home, asked=asked)
     return {
         "ok": True,
         "call_id": call_id,
@@ -286,7 +430,7 @@ def observe(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]
 
 
 _CALL_FOR_JUDGING = """
-    SELECT c.call_id, c.session_id, c.ts, c.tool, c.raw_input_masked, c.prompted, c.outcome,
+    SELECT c.call_id, c.session_id, c.ts, c.tool, c.raw_input_masked, c.first_reading, c.prompted, c.outcome,
            s.cwd, s.home, (SELECT 1 FROM intents i WHERE i.call_id = c.call_id) AS explained
     FROM calls c JOIN sessions s ON s.session_id = c.session_id
 """
@@ -321,10 +465,16 @@ def _rederive(conn: sqlite3.Connection, call: sqlite3.Row) -> int:
     first = min((r["ts"] for r in recorded), default=None)
     if recorded and redact.was_shortened(masked):
         actions = list(dict.fromkeys(static.Action(r["op"], r["target"], r["target_kind"]) for r in recorded))
+        flags = static.risk_floor(tool, masked, actions, cwd=cwd, home=home)[1]
+        # What the cut-off end showed is known only if it was kept when the call was asked.
+        kept = _kept_reading(call["first_reading"])
+        if kept is not None:
+            _keep_floor(conn, call["call_id"], kept[1])
     else:
-        actions = static.extract(tool, masked, cwd=cwd, home=home)
+        actions, floor = _read(tool, masked, cwd=cwd, home=home)
+        flags = floor[1]
+        _keep_floor(conn, call["call_id"], floor)  # for records made before the floor was stored
     conn.execute("DELETE FROM observations WHERE call_id = ? AND source = 'hook'", (call["call_id"],))
-    flags = static.risk_floor(tool, masked, actions, cwd=cwd, home=home)[1]
     for action in actions:
         verdict = compare.judge(
             compare.Observed(action.op, action.target, action.kind),
@@ -346,7 +496,15 @@ def _rederive(conn: sqlite3.Connection, call: sqlite3.Row) -> int:
             verdict_reason=verdict.reason,
             success=call["outcome"] == "success",
         )
+    _settle_os(conn, call["call_id"], expected, cwd=cwd, home=home, asked=bool(call["prompted"]))
     return len(actions)
+
+
+def _settle_os(conn: sqlite3.Connection, call_id: str, expected: Any, *, cwd: str, home: str, asked: bool) -> None:
+    if conn.execute("SELECT 1 FROM observations WHERE call_id = ? AND source = 'os' LIMIT 1", (call_id,)).fetchone():
+        from .oswatch import rules
+
+        rules.settle(conn, call_id, expected, cwd=cwd, home=home, asked=asked)
 
 
 def rejudge(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -370,8 +528,17 @@ def run(step: str, payload: dict[str, Any], db_path: Path | None = None) -> dict
         "store-intent": store_intent,
         "observe": observe,
         "rejudge": lambda conn, _payload: rejudge(conn),
+        "translate-plan": translate_plan,
+        "translate-prepare": translate_prepare,
+        "translate-store": translate_store,
     }
     try:
+        if step in ("prepare", "observe") and "agent" not in payload:
+            # The hook is a child of the agent: remember which process that is,
+            # so OS-level observation knows whose children to follow.
+            from .oswatch import procfs
+
+            payload = payload | {"agent": procfs.agent_process()}
         conn = db.connect(db_path or db.default_db_path())
         try:
             return steps[step](conn, payload)

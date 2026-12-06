@@ -17,7 +17,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from . import compare, paths
+from . import compare, paths, static, translate
 from .explain import DEFAULT_LANGUAGE, LANGUAGES
 from .store import db
 
@@ -545,6 +545,13 @@ def seed(conn: sqlite3.Connection, language: str = DEFAULT_LANGUAGE) -> str:
                 outcome=step.outcome,
                 duration_ms=step.duration_ms,
             )
+            # What the input itself shows, read the way a real call's is.
+            shown = static.extract(step.tool, step.tool_input, cwd=CWD, home=HOME)
+            floor, reasons = static.risk_floor(step.tool, step.tool_input, shown, cwd=CWD, home=HOME)
+            conn.execute(
+                "UPDATE calls SET risk_floor = ?, risk_reasons = ? WHERE call_id = ?",
+                (floor, json.dumps(reasons), call_id),
+            )
             expected = None
             if step.intent is not None:
                 intent = step.intent
@@ -557,7 +564,8 @@ def seed(conn: sqlite3.Connection, language: str = DEFAULT_LANGUAGE) -> str:
                     goal=intent.goal,
                     action_summary=intent.action,
                     future_use=intent.future_use,
-                    risk=intent.risk,
+                    # As in the real steps: an explanation never goes below what the input shows.
+                    risk=max(intent.risk, floor, key=static.LEVELS.index),
                     risk_reason=intent.risk_reason,
                     explainer_model=MODEL,
                     explainer_confidence=intent.confidence,
@@ -583,6 +591,24 @@ def seed(conn: sqlite3.Connection, language: str = DEFAULT_LANGUAGE) -> str:
                     verdict_reason=verdict.reason,
                     success=step.outcome == "success",
                 )
+        # The made-up session is written in both languages, so it can be read in
+        # either: the other telling is kept the way a real translation is.
+        other = next(one for one in LANGUAGES if one != language)
+        pairs: dict[str, str] = {TASK[language]: TASK[other]}
+        for mine, theirs in zip(steps, _steps(other), strict=True):
+            if mine.intent is None or theirs.intent is None:
+                continue
+            a, b = mine.intent, theirs.intent
+            pairs |= {a.headline: b.headline, a.goal: b.goal, a.action: b.action, a.future_use: b.future_use,
+                      a.risk_reason: b.risk_reason}
+            pairs |= {mine_why: their_why for (_, _, mine_why), (_, _, their_why) in zip(a.targets, b.targets)}
+        translate.store(
+            conn,
+            other,
+            {source: text for source, text in pairs.items() if source and text and source != text},
+            model="demo",
+            at=_iso(START),
+        )
         last = START + timedelta(seconds=steps[-1].at)
         conn.execute(
             "UPDATE sessions SET last_seen_at = ? WHERE session_id = ?", (_iso(last), SESSION_ID)
