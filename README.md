@@ -36,8 +36,10 @@ Early (0.0.1). It has been used on one machine, the author's.
 | Recording and judging actions | Works (from tool-call input), tested |
 | Dashboard (at a glance / analyst view) | Works; checked in a wide window. Narrow windows and dark mode not checked |
 | Explanation inside the terminal permission prompt (plain hooks) | Not built yet |
-| OS-level observation (eBPF) | Not built yet |
-| macOS, Windows, other agents | Not supported |
+| OS-level observation: `anthouse watch` | First version. Follows the programs the agent's commands start and their TCP connections, as an ordinary user, inside WSL and on the Windows side. It samples, so very short-lived programs are missed. Tried on one Windows 11 + WSL2 machine |
+| Exact OS-level observation (eBPF, ETW) | Not built yet; both need administrator rights |
+| Windows | Only as the host of WSL: the agent must run inside WSL. An agent running natively on Windows is not supported |
+| macOS, other agents | Not supported |
 
 ## Install
 
@@ -99,12 +101,50 @@ dashboard in the background and opens it in your browser on the request you were
 - **At a glance** (`/story.html`): the conclusion in one sentence; the permissions the AI used and the stated
   purpose; a map of your computer (what was touched with which permission, and whether that was in purpose); the
   route (requests in order, and how far out each one went); one request spelled out.
-- **Analyst view** (`/`): counts over time, a path tree, calls in order, filters.
+- **Analyst view** (`/`): how many requests need a look; filters by verdict, kind of action and path; counts
+  over time; a path tree; calls in order; for one call, what was said against what was done and the risk read
+  from its input; and the list of what was seen but tied to no request.
 
 ![The map of the computer](docs/dashboard-map.en.png)
 
 The dashboard follows your browser's language; the switch in the top bar changes it.
+
+An explanation is written once, in the language of its request. Read in the other language, the dashboard
+shows the translation if one is on record and the original otherwise, and says which. Translating happens only
+when you ask for it, with the **Translate explanations…** button in the side panel or `/anthouse-translate`.
+It first shows how many sentences there are and the expected tokens; the model is called only once you press
+start. Translations are kept, so a sentence is paid for once. Only the sentences written to be read are
+translated: verdicts, expected targets and risk levels stay exactly as recorded, whatever a translation says.
 Design notes and the references that were looked at are in [docs/dashboard.md](docs/dashboard.md) (Korean).
+
+## Watching at OS level
+
+A command line does not show what a script does once it runs. `anthouse watch` follows the programs the
+agent's commands actually start, and records what the command's own text did not show:
+
+```bash
+.venv/bin/anthouse watch
+```
+
+Leave it running in a terminal while you work with the agent. It prints what it sees and stores it against
+the request it belongs to; the dashboard marks those rows **Seen while running**.
+
+- **Inside WSL (or plain Linux)** it follows every program started under the agent's process, reads each
+  one's arguments for file paths and addresses, and notes the TCP connections they hold.
+- **On the Windows side**, when the machine is Windows with WSL: Windows cannot see into WSL, but it does
+  see the Windows programs an agent starts from there (`cmd.exe`, `powershell.exe`, ...). A small probe
+  run by Windows Python follows those, what they start in turn, and their connections. This needs Python
+  installed on Windows; without it only the WSL side is watched.
+
+It needs no administrator rights, only reads, and never touches the processes it follows. The price is that
+it samples. Measured on the author's machine with `scripts/measure_watch.py`, which runs programs whose
+lifetime is set exactly: it saw 59 to 60 of 60 programs that lived 5 ms or longer, 54 to 60 of those that
+lived 3 ms, and at most a third of those that lived 1 ms; of 40 connections it saw all that stayed open
+10 ms or longer. Not having seen something does not mean it did not happen. It does not see which files a
+program opens, only the paths in its arguments. With no command running it used 3 to 8% of one core in WSL
+(13 to 55% while a command starts programs non-stop) and about 5% on Windows. How requests are matched and
+judged, what the measurement found and fixed, and the limits are in
+[docs/os-observation.md](docs/os-observation.md) (Korean).
 
 ## Principles
 
@@ -116,8 +156,13 @@ Design notes and the references that were looked at are in [docs/dashboard.md](d
   stored or sent.
 - **Local only.** The dashboard binds to 127.0.0.1, is read-only, and needs a token that changes on every
   start. Its pages load nothing from any other address (d3 is bundled).
-- **One thing leaves your machine.** With the explanation turned on, the masked command and part of the recent
-  conversation are sent to the model so it can write the explanation. With it off, nothing is sent anywhere.
+- **Only model requests leave your machine, and there are two.** With the explanation turned on, the masked
+  command and part of the recent conversation are sent to the model so it can write the explanation. When you
+  ask for a translation, explanation sentences already stored (and already masked) are sent to the model. With
+  neither, nothing is sent anywhere.
+- **Those two are also where tokens are spent.** One explanation costs about 4,300 input and 620 output tokens
+  (estimated from character counts); from now on the count the model reports is recorded and shown in the
+  analyst view. A translation shows its estimate before it starts and what it really used when it ends.
 
 ## How actions are judged
 
@@ -131,13 +176,27 @@ An ordinary read inside the project counts as in scope even without an explanati
 `.env`, keys and certificates are excluded from that and always need one. The baseline is in
 [compare.py](src/anthouse/compare.py).
 
+An explanation that names too much names nothing. `/`, the whole home folder, or "any host" (`*`) do not
+count as expected targets. A sensitive file is put in scope only by an explanation that points at that file
+or its folder; a wide target such as `src/**` or the project folder does not cover it.
+
 ## Known limits
 
-- **It cannot see inside scripts.** Records are read from the input of each tool call. Files a script opens or
-  addresses it connects to while running are not seen. That needs OS-level observation, which is not built yet.
+- **It sees only part of what happens inside scripts.** Without `anthouse watch`, records are read from the
+  input of each tool call and nothing a script does while running is seen. With it, the programs a script
+  starts and their connections are seen, but not very short-lived programs and not the files a program opens.
+  Seeing those needs kernel-level observation (eBPF, ETW), which is not built yet.
 - **The command reader is conservative and incomplete.** It does not parse all of shell syntax.
 - **Very long commands are stored up to 4,000 characters.** They are read in full when they run, but later
   improvements to the reader cannot be applied to those records again.
+- **What is written into a command is stored as part of the command.** Contents handed over by the file
+  tools become a hash and a size, but a script or here-document (`<<EOF`) typed into a shell command is part
+  of "what was run", so it is kept, masked, up to 4,000 characters.
+- **Masking goes by shape and by name.** Known formats and names (`password`, `token`, `-u user:password`
+  and the like) are masked; a secret with an ordinary name and an ordinary shape can get through.
+- **The record lives under the same user as the AI.** What is being watched runs as the same account, so it
+  could edit the record file or call this tool's recording commands itself. Such a command is recorded like
+  any other, but the record is not tamper-proof.
 - **It is not a security boundary.** It shows what happened. It does not stop anything.
 
 ## Tests
