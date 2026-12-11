@@ -36,12 +36,33 @@ export type Entry = {
   intent: Intent | null
 }
 
+// What translating a session's explanations is expected to cost, per language to translate into.
+export type TranslationPlan = { sentences: number; requests: number; input: number; output: number }
+
+// Where the translation of the session's stored explanations stands.
+// idle: nothing to say. looking: counting what there is. offer: the counts and
+// expected cost are on show, nothing has been spent. running: requests are
+// going out. done: finished or stopped, with what was really spent.
+export type Translation = {
+  phase: 'idle' | 'looking' | 'offer' | 'running' | 'done' | 'none' | 'failed'
+  plan?: { ko: TranslationPlan; en: TranslationPlan }
+  target?: 'ko' | 'en'
+  total?: number
+  translated?: number
+  left?: number
+  input?: number
+  output?: number
+  isStopping?: boolean
+  isStopped?: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
     // entries: the explained calls, oldest first (shape tag `entries-4`: an
     // entry carries its language). open: the id of the entry being shown, or
     // '' for the newest.
     // dash: what the last press of "open in dashboard" came to, '' for nothing.
-    'anthouse-explain': { entries: Shaped<Entry[]>; open: string; dash: string }
+    // translation: where translating the session's stored explanations stands.
+    'anthouse-explain': { entries: Shaped<Entry[]>; open: string; dash: string; translation: Translation }
   }
 }

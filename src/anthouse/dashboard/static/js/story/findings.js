@@ -25,6 +25,12 @@ function say(form, o, call) {
     const said = call?.targets.find((target) => target.touched && target.op !== 'exec' && target.op !== 'network')?.op ?? 'read';
     return t(`${form}.mismatch`, { only: t(`find.only.${said}`), did: t(`${form}.did.${o.op}`) });
   }
+  if (o.reason === 'os_unlisted') {
+    // Seen at OS level: the command's text did not show it either.
+    if (o.kind === 'command') return t(`${form}.hidden.${o.platform === 'windows' ? 'windows' : 'command'}`);
+    if (o.kind === 'host') return t(`${form}.hidden.host`);
+    return t(`${form}.hidden.${o.op}`);
+  }
   if (o.kind === 'host') return t(`${form}.unexpected.host`);
   if (o.kind === 'command') return t(`${form}.unexpected.command`);
   return t(`${form}.unexpected.${o.op}`);
@@ -40,9 +46,12 @@ export function describeNote(o, call) {
 }
 
 // An explanation says approving changes nothing with a fixed phrase, in the
-// language it was written in.
-export function changesNothing(enables) {
-  return /바뀌는 것 없음|nothing changes/i.test(enables ?? '');
+// language it was written in. The phrase is the explainer's word, so it only
+// counts while what the request was seen to do agrees: no write, delete or
+// connection among its actions.
+const CHANGES = new Set(['write', 'delete', 'network']);
+export function changesNothing(enables, observations = []) {
+  return /바뀌는 것 없음|nothing changes/i.test(enables ?? '') && !observations.some((o) => CHANGES.has(o.op));
 }
 
 // One finding per call that did something outside its explanation.

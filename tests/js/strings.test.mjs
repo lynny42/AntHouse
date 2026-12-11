@@ -80,8 +80,53 @@ test('label families: the glossary words, and a fallback for values the page doe
 
 test('Korean note forms are the sentences with the ending swapped, nothing else', () => {
   const notes = Object.keys(DICT.ko).filter((key) => key.startsWith('note.'));
-  assert.equal(notes.length, 20);
+  assert.equal(notes.length, 26);
   for (const key of notes) {
     assert.equal(DICT.ko[key], DICT.ko[key.replace(/^note\./, 'find.')].replace(/습니다$/, '음'), key);
   }
+});
+
+test('every reason the comparison can give has a sentence in both languages', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../../src/anthouse/compare.py', import.meta.url), 'utf8');
+  const reasons = [...source.matchAll(/^REASON_\w+ = "(\w+)"/gm)].map((m) => m[1]);
+  assert.ok(reasons.includes('routine') && reasons.length >= 9, reasons.join(' '));
+  for (const reason of reasons) {
+    assert.ok(DICT.ko[`reason.${reason}`], `ko ${reason}`);
+    assert.ok(DICT.en[`reason.${reason}`], `en ${reason}`);
+  }
+});
+
+test('every reason for a risk floor has a sentence in both languages, the same as the panel shows', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../../src/anthouse/explain.py', import.meta.url), 'utf8');
+  const block = source.slice(source.indexOf('FLOOR_REASON = {'), source.indexOf('NOTHING_CHANGES'));
+  for (const language of ['ko', 'en']) {
+    const part = block.slice(block.indexOf(`"${language}": {`));
+    const entries = [...part.slice(0, part.indexOf('},')).matchAll(/^\s+"(\w+)": "(.*)",$/gm)];
+    assert.ok(entries.length >= 12, `${language} ${entries.length}`);
+    for (const [, code, sentence] of entries) {
+      // The page writes the same sentence, without the full stop it does not use.
+      assert.equal(DICT[language][`floor.${code}`], sentence.replace(/\.$/, ''), `${language} ${code}`);
+    }
+  }
+  assert.equal(strings.floorLabel('network'), '외부 주소에 접속합니다');
+  assert.equal(strings.floorLabel('something_new'), undefined);
+});
+
+test('an explanation not shown as written says so, in the page language', async () => {
+  const { languageNote, setLang } = await import('../../src/anthouse/dashboard/static/js/strings.js');
+  setLang('en');
+  assert.equal(languageNote({ isTranslated: false, isMissing: false }), null);
+  assert.equal(languageNote(null), null);
+  assert.deepEqual(languageNote({ isTranslated: true, isMissing: false, language: 'ko', written: { goal: '내용을 확인하려고' } }), {
+    text: 'Translated from Korean',
+    title: 'As written: 내용을 확인하려고',
+  });
+  assert.equal(languageNote({ isTranslated: false, isMissing: true, language: 'ko' }).text, 'Written in Korean · not translated yet');
+  assert.equal(languageNote({ isTranslated: true, isMissing: true, language: 'ko' }).text, 'Written in Korean · only partly translated');
+  setLang('ko');
+  assert.equal(languageNote({ isTranslated: true, isMissing: false, language: 'en', written: {} }).text, '영어에서 번역됨');
+  // A sentence whose language could not be told is taken to be in the other one.
+  assert.equal(languageNote({ isTranslated: false, isMissing: true, language: null }).text, '영어로 쓰인 설명 · 아직 번역 없음');
 });

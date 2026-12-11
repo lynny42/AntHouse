@@ -6,22 +6,31 @@ import json
 import sqlite3
 from typing import Any
 
-from .. import compare, paths
+from .. import compare, paths, translate
 
 MAX_OBSERVATIONS = 20_000
+_NOT_SENT = frozenset({"first_reading", "risk_floor", "risk_reasons"})  # kept readings; the session payload carries the floor
 SUMMARY_CHARS = 140
 _SUMMARY_KEYS = ("command", "file_path", "url", "pattern", "query", "path")
 
 
 def list_sessions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every session, newest first, with how many of its requests need a look.
+
+    The counts are requests, as on the at-a-glance page: ``out_of_scope`` is the
+    requests with an action outside their explanation, ``unexplained`` the
+    requests whose only flagged actions had no explanation.
+    """
     rows = conn.execute(
         """
         SELECT s.session_id, s.cwd, s.started_at, s.last_seen_at, s.source,
                (SELECT COUNT(*) FROM calls c WHERE c.session_id = s.session_id) AS calls,
-               (SELECT COUNT(*) FROM observations o
+               (SELECT COUNT(DISTINCT o.call_id) FROM observations o
                  WHERE o.session_id = s.session_id AND o.verdict = 'out_of_scope') AS out_of_scope,
-               (SELECT COUNT(*) FROM observations o
-                 WHERE o.session_id = s.session_id AND o.verdict = 'unexplained') AS unexplained
+               (SELECT COUNT(DISTINCT o.call_id) FROM observations o
+                 WHERE o.session_id = s.session_id AND o.verdict = 'unexplained'
+                   AND NOT EXISTS (SELECT 1 FROM observations x
+                                    WHERE x.call_id = o.call_id AND x.verdict = 'out_of_scope')) AS unexplained
         FROM sessions s
         ORDER BY s.last_seen_at DESC
         """
@@ -50,6 +59,55 @@ def _summary(raw_input_masked: str, cwd: str) -> str:
     return text if len(text) <= SUMMARY_CHARS else text[: SUMMARY_CHARS - 1] + "…"
 
 
+def _floor(level: str | None, reasons: str | None) -> dict[str, Any] | None:
+    if level not in ("low", "medium", "high"):
+        return None
+    try:
+        codes = json.loads(reasons or "[]")
+    except ValueError:
+        codes = []
+    return {"level": level, "reasons": [str(code) for code in codes] if isinstance(codes, list) else []}
+
+
+_SENTENCES = ("headline", "task", "goal", "action_summary", "enables", "future_use", "risk_reason")
+
+
+def _intent(intent: sqlite3.Row, readers: dict[str, Any], untranslated: dict[str, int]) -> dict[str, Any]:
+    """An explanation as it was written, with what is on record of it in the other language.
+
+    ``alt[language]`` holds only the sentences that differ when read in that
+    language, and ``missing`` when some sentence has no translation yet. The
+    risk level and the confidence are codes, not sentences, and are never
+    taken from a translation.
+    """
+    own = {field: intent[field] for field in _SENTENCES}
+    own["before"] = _steps(intent["before_steps"])
+    alt: dict[str, dict[str, Any]] = {}
+    for language, read in readers.items():
+        other: dict[str, Any] = {}
+        states = set()
+        for field in _SENTENCES:
+            text, state = read(own[field])
+            states.add(state)
+            if state == "translated":
+                other[field] = text
+        before = [read(step) for step in own["before"]]
+        states.update(state for _, state in before)
+        if any(state == "translated" for _, state in before):
+            other["before"] = [text for text, _ in before]
+        if "missing" in states:
+            other["missing"] = True
+            untranslated[language] += 1
+        if other:
+            alt[language] = other
+    return own | {
+        "risk": intent["risk"],
+        "confidence": intent["explainer_confidence"],
+        "language": translate.language_of(" ".join((own["headline"], own["goal"]))),
+        "alt": alt,
+    }
+
+
 def _steps(raw: str) -> list[str]:
     try:
         steps = json.loads(raw)
@@ -64,6 +122,7 @@ def _targets(
     *,
     cwd: str,
     home: str,
+    readers: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Expected targets, each marked with whether anything actually touched it."""
     out = []
@@ -86,6 +145,15 @@ def _targets(
             "root": None,
             "rel": None,
         }
+        # The reason given for a target is a sentence, and may be on record in the other language.
+        why_alt = {
+            language: text
+            for language, read in (readers or {}).items()
+            for text, state in [read(row["why"] or "")]
+            if state == "translated"
+        }
+        if why_alt:
+            item["why_alt"] = why_alt
         # A concrete (non-glob) path can be placed in the path tree even when
         # nothing touched it, so the tree can show "expected but not accessed".
         if row["op"] not in ("network", "exec") and not paths.has_glob(row["path_or_glob"]):
@@ -105,13 +173,16 @@ def session_events(conn: sqlite3.Connection, session_id: str) -> dict[str, Any] 
 
     observation_rows = conn.execute(
         """
-        SELECT id, call_id, ts, source, op, target, target_kind, success, verdict, verdict_reason
-        FROM observations WHERE session_id = ? ORDER BY ts, id LIMIT ?
+        SELECT id, call_id, ts, source, op, target, target_kind, success, verdict, verdict_reason,
+               platform, detail
+        FROM observations WHERE session_id = ? ORDER BY (verdict = 'in_scope'), ts, id LIMIT ?
         """,
         (session_id, MAX_OBSERVATIONS + 1),
     ).fetchall()
     truncated = len(observation_rows) > MAX_OBSERVATIONS
-    observation_rows = observation_rows[:MAX_OBSERVATIONS]
+    # When there are more rows than are sent, the ones that need a look are never the ones left
+    # out: a flood of ordinary actions cannot push them off the page.
+    observation_rows = sorted(observation_rows[:MAX_OBSERVATIONS], key=lambda row: (row["ts"], row["id"]))
 
     by_call: dict[str, list[sqlite3.Row]] = {}
     observations = []
@@ -131,6 +202,9 @@ def session_events(conn: sqlite3.Connection, session_id: str) -> dict[str, Any] 
                 "success": bool(row["success"]),
                 "verdict": row["verdict"],
                 "reason": row["verdict_reason"],
+                # Set on rows seen at OS level: which side saw it, and the started program's arguments.
+                "platform": row["platform"],
+                "detail": row["detail"],
                 "root": root,
                 "rel": rel,
             }
@@ -158,11 +232,16 @@ def session_events(conn: sqlite3.Connection, session_id: str) -> dict[str, Any] 
     ):
         target_rows.setdefault(row["call_id"], []).append(row)
 
+    # A sentence written in one language is sent with its stored translation into the other, when
+    # there is one, so the page can be read in either without asking again.
+    readers = {language: translate.reader(conn, language) for language in translate.LANGUAGES}
+    untranslated = dict.fromkeys(translate.LANGUAGES, 0)
+
     calls = []
     for row in conn.execute(
         """
         SELECT call_id, ts, tool, raw_input_masked, permission_mode, prompted,
-               explain_status, outcome, duration_ms
+               explain_status, outcome, duration_ms, risk_floor, risk_reasons
         FROM calls WHERE session_id = ? ORDER BY ts, call_id
         """,
         (session_id,),
@@ -179,31 +258,23 @@ def session_events(conn: sqlite3.Connection, session_id: str) -> dict[str, Any] 
                 "explain_status": row["explain_status"],
                 "outcome": row["outcome"],
                 "duration_ms": row["duration_ms"],
-                "intent": None
-                if intent is None
-                else {
-                    "headline": intent["headline"],
-                    "task": intent["task"],
-                    "before": _steps(intent["before_steps"]),
-                    "goal": intent["goal"],
-                    "action_summary": intent["action_summary"],
-                    "enables": intent["enables"],
-                    "future_use": intent["future_use"],
-                    "risk": intent["risk"],
-                    "risk_reason": intent["risk_reason"],
-                    "confidence": intent["explainer_confidence"],
-                },
+                # What the input itself shows, read without a model: the level and the reason codes.
+                "floor": _floor(row["risk_floor"], row["risk_reasons"]),
+                "intent": None if intent is None else _intent(intent, readers, untranslated),
                 "targets": _targets(
                     target_rows.get(row["call_id"], []),
                     by_call.get(row["call_id"], []),
                     cwd=cwd,
                     home=home,
+                    readers=readers,
                 ),
             }
         )
 
     return {
         "session": dict(session),
+        # How many explanations have a sentence that is only in the other language, per language read in.
+        "untranslated": untranslated,
         "calls": calls,
         "observations": observations,
         "truncated": truncated,
@@ -216,6 +287,6 @@ def call_detail(conn: sqlite3.Connection, call_id: str) -> dict[str, Any] | None
         return None
     intent = conn.execute("SELECT * FROM intents WHERE call_id = ?", (call_id,)).fetchone()
     return {
-        "call": dict(call) | {"prompted": bool(call["prompted"])},
+        "call": {k: call[k] for k in call.keys() if k not in _NOT_SENT} | {"prompted": bool(call["prompted"])},
         "intent": None if intent is None else dict(intent),
     }

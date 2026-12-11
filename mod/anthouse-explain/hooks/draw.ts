@@ -315,7 +315,10 @@ export function drawRequest(
   // ---- what approving allows ------------------------------------------------
   if (intent !== null && intent.enables !== '') {
     const lines = wrap(intent.enables, W - 60, 13, 3, plain)
-    const isNothing = NOTHING.some(phrase => intent.enables.includes(phrase))
+    // The phrase is the explainer's word: the check mark is drawn only while what the input
+    // itself shows agrees with it (nothing written, deleted or connected to).
+    const changes = entry.observed.some(one => one.op === 'write' || one.op === 'delete' || one.op === 'network')
+    const isNothing = !changes && NOTHING.some(phrase => intent.enables.includes(phrase))
     const h = 14 + 15 + lines.length * 19 + 12
     out.push(`<rect x="0.5" y="${y + 0.5}" width="${W - 1}" height="${h}" rx="12" class="bg hair" stroke-width="1"/>`)
     out.push(`<circle cx="24" cy="${y + 26}" r="12" class="soft"/>`)

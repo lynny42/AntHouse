@@ -2,7 +2,7 @@
 // Its only import is the wording (also pure), so it can be unit-tested with
 // `node --test`.
 
-import { t } from './strings.js';
+import { getLang, t } from './strings.js';
 
 // Display order is also the order the colours were validated in.
 export const OPS = ['read', 'write', 'exec', 'network', 'delete'];
@@ -11,14 +11,63 @@ export const OP_LETTER = { read: 'R', write: 'W', exec: 'X', network: 'N', delet
 export const VERDICTS = ['in_scope', 'unexplained', 'out_of_scope'];
 export const ROOTS = ['project', 'home', 'system', 'network', 'command'];
 
+// The sentences of an explanation: what a model wrote to be read.
+const SENTENCES = ['headline', 'task', 'goal', 'action_summary', 'enables', 'future_use', 'risk_reason'];
+
+// An explanation as the page shows it in `lang`: each sentence from the
+// translation on record when there is one, as it was written otherwise.
+// `written` keeps the original; anything that reads a sentence for what it
+// means (not to show it) reads that one. Risk and confidence are codes and
+// are never taken from a translation.
+export function explained(intent, lang = getLang()) {
+  if (!intent) return intent;
+  const written = intent.written ?? intent;
+  const other = written.alt?.[lang] ?? {};
+  const shown = { ...written, written, isTranslated: false, isMissing: Boolean(other.missing) };
+  for (const field of SENTENCES) {
+    if (typeof other[field] !== 'string') continue;
+    shown[field] = other[field];
+    shown.isTranslated = true;
+  }
+  if (Array.isArray(other.before)) {
+    shown.before = other.before;
+    shown.isTranslated = true;
+  }
+  return shown;
+}
+
+// Put every explanation of the session in `lang`. Run again when the language changes.
+export function localise(data, lang = getLang()) {
+  for (const call of data.calls) {
+    call.intent = explained(call.intent, lang);
+    for (const target of call.targets ?? []) {
+      if (target.whyWritten === undefined) target.whyWritten = target.why ?? '';
+      target.why = target.why_alt?.[lang] ?? target.whyWritten;
+    }
+  }
+  // Explanations with a sentence still only in the other language.
+  data.waiting = data.untranslated?.[lang] ?? 0;
+  return data;
+}
+
 export function prepare(payload) {
-  const calls = payload.calls.map((c) => ({ ...c, t: Date.parse(c.ts), observations: [] }));
+  const calls = payload.calls.map((c) => ({
+    ...c,
+    ...(c.targets ? { targets: c.targets.map((target) => ({ ...target })) } : {}),
+    t: Date.parse(c.ts),
+    observations: [],
+  }));
   const callById = new Map(calls.map((c) => [c.call_id, c]));
   const observations = payload.observations.map((o) => ({ ...o, t: Date.parse(o.ts) }));
+  // Seen while watching the processes, but not tied to any request: counted
+  // everywhere an action is, and listed on their own so they can be looked at.
+  const loose = [];
   let lo = Infinity;
   let hi = -Infinity;
   for (const o of observations) {
-    callById.get(o.call_id)?.observations.push(o);
+    const call = callById.get(o.call_id);
+    if (call) call.observations.push(o);
+    else loose.push(o);
     if (o.t < lo) lo = o.t;
     if (o.t > hi) hi = o.t;
   }
@@ -28,14 +77,16 @@ export function prepare(payload) {
   }
   if (!Number.isFinite(lo)) [lo, hi] = [0, 1000];
   if (hi <= lo) hi = lo + 1000;
-  return {
+  return localise({
     session: payload.session,
     calls,
     callById,
     observations,
+    loose,
     extent: [lo, hi],
     truncated: Boolean(payload.truncated),
-  };
+    untranslated: payload.untranslated ?? {},
+  });
 }
 
 export function defaultFilters() {
@@ -66,10 +117,15 @@ export function underPath(item, path) {
   return item.rel === path.rel || item.rel.startsWith(path.rel + '/');
 }
 
+// Why an action counted as ordinary with no explanation naming it: a read
+// inside the project, something nobody had to be asked about, or a program a
+// command's own programs started.
+export const ROUTINE_REASONS = new Set(['baseline', 'routine', 'os_helper']);
+
 export function passes(o, f, skip = {}) {
   if (!f.ops.has(o.op)) return false;
   if (!f.verdicts.has(o.verdict)) return false;
-  if (f.hideBaseline && o.reason === 'baseline') return false;
+  if (f.hideBaseline && ROUTINE_REASONS.has(o.reason)) return false;
   if (f.text && !o.target.toLowerCase().includes(f.text.toLowerCase())) return false;
   if (!skip.range && f.range && (o.t < f.range[0] || o.t > f.range[1])) return false;
   if (!skip.path && f.path && !underPath(o, f.path)) return false;
@@ -253,7 +309,7 @@ export function flattenTree(roots, expanded) {
 
 // ---- call list (session view) ----------------------------------------------
 
-export function callRows(data, f, poiFirst = false) {
+export function callRows(data, f) {
   const narrowed = isNarrowed(f);
   const rows = [];
   for (const call of data.calls) {
@@ -266,11 +322,30 @@ export function callRows(data, f, poiFirst = false) {
     const counts = countVerdicts(obs);
     rows.push({ call, obs, out: counts.out_of_scope, unexplained: counts.unexplained });
   }
-  if (poiFirst) {
-    const rank = (r) => (r.out > 0 ? 0 : r.unexplained > 0 ? 1 : 2);
-    rows.sort((a, b) => rank(a) - rank(b) || a.call.t - b.call.t);
-  }
   return rows;
+}
+
+// The actions tied to no request that pass the filters, oldest first.
+export function looseRows(data, f) {
+  return data.loose.filter((o) => passes(o, f));
+}
+
+// How many requests need a look, counted the way the at-a-glance page counts
+// them: a request with any action outside its explanation is "out of scope";
+// one whose only flagged actions had no explanation is "unexplained".
+export function requestCounts(rows) {
+  const counts = { total: rows.length, out_of_scope: 0, unexplained: 0 };
+  for (const row of rows) {
+    if (row.out > 0) counts.out_of_scope += 1;
+    else if (row.unexplained > 0) counts.unexplained += 1;
+  }
+  return counts;
+}
+
+// The risk on show for a request: the explanation's (already no lower than
+// what the input shows), or what the input shows when there is no explanation.
+export function riskOf(call) {
+  return call.intent?.risk ?? call.floor?.level ?? null;
 }
 
 // ---- formatting --------------------------------------------------------------

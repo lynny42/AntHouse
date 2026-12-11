@@ -45,6 +45,25 @@ const ko = {
   dashOpened: '브라우저에서 대시보드를 열었습니다.',
   dashAddress: (url: string) => `브라우저를 열지 못했습니다. 이 주소를 직접 여세요: ${url}`,
 
+  // The same explanations in the other language, for the dashboard.
+  languageName: { ko: '한국어', en: '영어' } as Record<Language, string>,
+  translate: '설명 번역…',
+  translateLooking: '번역할 문장을 세는 중…',
+  translateNone: '이 세션의 설명에는 번역할 문장이 없습니다.',
+  translateFailed: 'anthouse 명령에서 번역할 문장을 받지 못했습니다.',
+  translateOffer: (from: string, to: string, sentences: string, requests: string, tokens: string, model: string) =>
+    `${from} 문장 ${sentences}개를 ${to}로: 모델(${model}) 요청 약 ${requests}번, 약 ${tokens} 토큰 예상`,
+  translateWhat: '이미 가려진 채 저장된 설명 문장만 모델로 보냅니다. 판정과 위험도는 바뀌지 않습니다.',
+  translateStart: (to: string) => `${to}로 번역`,
+  translateClose: '닫기',
+  translateStop: '중지',
+  translateRunning: (to: string, done: string, total: string) => `${to}로 번역 중… ${done} / ${total} 문장`,
+  translateStopping: '진행 중인 요청까지만 하고 멈춥니다…',
+  translateDone: (to: string, done: string, input: string, output: string) =>
+    `${to}로 ${done}문장을 번역했습니다 (입력 ${input} · 출력 ${output} 토큰). 대시보드를 새로 고치면 보입니다.`,
+  translateLeft: (left: string) => ` ${left}문장은 번역하지 못해 원문으로 남았습니다.`,
+  translateStopped: ' 중간에 멈췄습니다. 다시 누르면 남은 것부터 이어집니다.',
+
   // The terminal's text version.
   riskWord: { low: '', medium: '주의', high: '위험' },
   review: '확인',
@@ -62,6 +81,11 @@ const ko = {
   // The command and the self-check tool.
   commandDescription: '권한 요청 해석 패널을 엽니다',
   commandDone: '권한 요청 해석 패널을 열었습니다.',
+  translateCommandDescription: '저장된 설명을 다른 언어로 번역합니다: en 또는 ko, 모든 세션은 all. 언어를 안 붙이면 예상 비용만 알려 줍니다.',
+  translateCommandStarted: (to: string) => `${to}로 번역을 시작했습니다. 진행 상황은 권한 요청 해석 패널에 나옵니다.`,
+  translateCommandHint: '시작하려면 /anthouse-translate en 또는 /anthouse-translate ko 를 입력하세요. 뒤에 all 을 붙이면 기록된 모든 세션이 대상입니다.',
+  translateEvery: '이 세션만 대상입니다. 기록된 모든 세션은 /anthouse-translate all 로 예상 비용을 볼 수 있습니다.',
+  translateBusy: '이미 번역하는 중입니다.',
   toolDescription:
     'anthouse 확장 자체 점검: anthouse 명령을 실행할 수 있는지, 설명용 모델이 답하는지 확인하고 결과를 글로 돌려줍니다. 아무것도 바꾸지 않습니다.',
   check: {
@@ -132,6 +156,24 @@ const en: Words = {
   dashOpened: 'The dashboard is open in your browser.',
   dashAddress: url => `The browser could not be opened. Open this address yourself: ${url}`,
 
+  languageName: { ko: 'Korean', en: 'English' },
+  translate: 'Translate explanations…',
+  translateLooking: 'Counting the sentences to translate…',
+  translateNone: 'This session\'s explanations have nothing to translate.',
+  translateFailed: 'The anthouse command did not give the sentences to translate.',
+  translateOffer: (from, to, sentences, requests, tokens, model) =>
+    `${from} into ${to}: ${sentences} sentences, about ${tokens} tokens expected (model ${model}, requests: ${requests})`,
+  translateWhat: 'Only explanation sentences already stored, with secrets masked, are sent to the model. Verdicts and risk do not change.',
+  translateStart: to => `Translate into ${to}`,
+  translateClose: 'Close',
+  translateStop: 'Stop',
+  translateRunning: (to, done, total) => `Translating into ${to}… ${done} / ${total} sentences`,
+  translateStopping: 'Stopping after the requests under way…',
+  translateDone: (to, done, input, output) =>
+    `Sentences translated into ${to}: ${done} (${input} input · ${output} output tokens). Reload the dashboard to see them.`,
+  translateLeft: left => ` Not translated, left as written: ${left}.`,
+  translateStopped: ' Stopped part-way. Press again to carry on with the rest.',
+
   riskWord: { low: '', medium: 'Caution', high: 'Risky' },
   review: 'Review',
   status: {
@@ -147,6 +189,11 @@ const en: Words = {
 
   commandDescription: 'Opens the permission request panel',
   commandDone: 'The permission request panel is open.',
+  translateCommandDescription: 'Translates stored explanations into the other language: en or ko, all for every session. Without a language it only says what it would cost.',
+  translateCommandStarted: to => `Translation into ${to} has started. Progress shows in the permission request panel.`,
+  translateCommandHint: 'To start, type /anthouse-translate en or /anthouse-translate ko. Add all to cover every recorded session.',
+  translateEvery: 'This covers this session only. For every recorded session, /anthouse-translate all shows the expected cost.',
+  translateBusy: 'A translation is already running.',
   toolDescription:
     'Self-check of the anthouse mod: checks that the anthouse command can be run and that the explainer model answers, and returns the result as text. Changes nothing.',
   check: {

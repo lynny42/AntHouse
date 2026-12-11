@@ -11,6 +11,9 @@ what approving changes, and the risks together with anything the AI's explanatio
 - The risks and the "not covered" list are read straight from the call's input, not written by the AI.
 - To write the explanation, the masked command and part of the recent conversation are sent to the model.
   Secrets become `***` and file contents become a hash and a size before anything is sent.
+- On request only, it translates the stored explanations into the other language (Korean or English) so the
+  dashboard can be read in either. It first shows the number of sentences and the expected tokens, and calls
+  the model only when you start it. Only explanation sentences already stored are sent.
 
 ## Requirements
 
@@ -29,6 +32,11 @@ what approving changes, and the risks together with anything the AI's explanatio
 ## Use
 
 - The panel opens when a call asks for approval. `/anthouse` opens it by hand.
+- **Translate explanations…** in the panel counts what this session has only in the other language and shows
+  the expected cost; **Translate into …** starts, **Stop** ends it after the requests under way. Pressing it
+  again later carries on with what is left.
+- `/anthouse-translate` says the cost, `/anthouse-translate en` (or `ko`) starts. Add `all` to cover every
+  recorded session instead of this one.
 - If something seems off, ask the agent to "check the anthouse extension": its self-check tool tests the
   command, the recording step and the model's answer one by one and reports each.
 

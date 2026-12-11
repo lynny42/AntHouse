@@ -16,7 +16,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Entry, Intent, Seen } from '../types'
+import type { Entry, Intent, Seen, Translation, TranslationPlan } from '../types'
 
 import { drawRequest } from './draw'
 import { WORDS, detect, isLanguage } from './words'
@@ -32,6 +32,9 @@ const entries = atom({ plugin: 'anthouse-explain', key: 'entries' } as const, []
 const open = atom({ plugin: 'anthouse-explain', key: 'open' } as const, '')
 // What the last press of the dashboard button came to ('' for nothing to say).
 const dash = atom({ plugin: 'anthouse-explain', key: 'dash' } as const, '')
+
+// Where translating the session's stored explanations stands.
+const translation = atom({ plugin: 'anthouse-explain', key: 'translation' } as const, { phase: 'idle' } as Translation)
 
 const RISK_COLOR = { low: 'inactive', medium: 'warning', high: 'error' } as const
 
@@ -146,6 +149,200 @@ async function openDashboard($: EngineInterface, callId: string, language: Langu
   )
 }
 
+// ---- the same explanations in the other language ------------------------------
+//
+// The dashboard can be read in Korean or English, but an explanation is
+// written once, in the language of its request. On the person's press (never
+// by itself: it spends tokens) the stored sentences that are only in the other
+// language are translated and kept, so each is paid for once. The command
+// picks what to send, and checks and stores what comes back; this only asks
+// the model. Nothing a verdict or a risk level rests on is translated.
+
+type TranslateRequest = { ids: string[]; system: string; prompt: string }
+type TranslatePrepared = { remaining: number; max_tokens: number; requests: TranslateRequest[] }
+type TranslateStored = { stored: number; failed: string[]; remaining: number }
+
+// Set by the stop button; read between rounds of requests.
+let isStopAsked = false
+let isTranslating = false
+
+const count = (n: number) => String(Math.round(n)).replace(/\B(?=(\d{3})+$)/g, ',')
+
+// In place of a session id: every session on record.
+const EVERY_SESSION = '*'
+
+async function planTranslation($: EngineInterface, isEverySession = false) {
+  const sessionId = isEverySession ? EVERY_SESSION : await $.session.id()
+  const planned = await step<{ targets: { ko: TranslationPlan; en: TranslationPlan } }>($, 'translate-plan', {
+    session_id: sessionId,
+  })
+
+  return planned?.targets ?? null
+}
+
+// Count what there is to translate and show what it would cost. Spends nothing.
+async function offerTranslation($: EngineInterface) {
+  if (isTranslating) return
+  await update($, translation, () => ({ phase: 'looking' as const }))
+  const plan = await planTranslation($)
+  await update($, translation, (): Translation =>
+    plan === null
+      ? { phase: 'failed' }
+      : plan.ko.sentences + plan.en.sentences === 0
+        ? { phase: 'none' }
+        : { phase: 'offer', plan },
+  )
+}
+
+// Start a run without holding the press (or the command) that asked for it.
+async function startTranslation($: EngineInterface, target: Language, isEverySession = false) {
+  if (isTranslating) return
+  await update($, translation, (): Translation => ({ phase: 'running', target, total: 0, translated: 0 }))
+  $.clock.after(1, () => {
+    void translate($, target, isEverySession).catch(() => undefined)
+  })
+}
+
+async function translate($: EngineInterface, target: Language, isEverySession = false) {
+  if (isTranslating) return
+  isTranslating = true
+  isStopAsked = false
+  const sessionId = isEverySession ? EVERY_SESSION : await $.session.id()
+  const state: Translation = { phase: 'running', target, total: 0, translated: 0, left: 0, input: 0, output: 0 }
+  const skip: string[] = []
+  let emptyRounds = 0
+  try {
+    for (;;) {
+      const prepared = await step<TranslatePrepared>($, 'translate-prepare', {
+        session_id: sessionId,
+        language: target,
+        skip,
+      })
+      if (prepared === null) {
+        state.phase = (state.translated ?? 0) > 0 ? 'done' : 'failed'
+        break
+      }
+      if (state.total === 0) state.total = prepared.remaining
+      await update($, translation, () => ({ ...state }))
+      if (prepared.requests.length === 0) {
+        state.phase = 'done'
+        break
+      }
+      // A round's requests go out together; each answer is checked and stored by the command.
+      const round = await Promise.all(
+        prepared.requests.map(async request => {
+          const answer = await $.model.complete({
+            model: config.model,
+            system: request.system,
+            prompt: request.prompt,
+            effort: 'low',
+            maxTokens: prepared.max_tokens,
+            timeoutMs: 90000,
+          })
+          if (!answer.isAnswered) {
+            // A reply that came back empty was still paid for.
+            const spent = 'usage' in answer ? answer.usage : undefined
+
+            return {
+              stored: 0,
+              failed: request.ids,
+              input: spent ? spent.input_tokens + spent.cache_read_input_tokens + spent.cache_creation_input_tokens : 0,
+              output: spent?.output_tokens ?? 0,
+            }
+          }
+          const stored = await step<TranslateStored>($, 'translate-store', {
+            session_id: sessionId,
+            language: target,
+            ids: request.ids,
+            text: answer.text,
+            model: config.model,
+            usage: answer.usage,
+          })
+          const usage = answer.usage
+
+          return {
+            stored: stored?.stored ?? 0,
+            failed: stored?.failed ?? request.ids,
+            input: usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens,
+            output: usage.output_tokens,
+          }
+        }),
+      )
+      let stored = 0
+      for (const one of round) {
+        stored += one.stored
+        // What a model did not give is not asked for again in this run.
+        skip.push(...one.failed)
+        state.input = (state.input ?? 0) + one.input
+        state.output = (state.output ?? 0) + one.output
+      }
+      state.translated = (state.translated ?? 0) + stored
+      state.left = skip.length
+      await update($, translation, () => ({ ...state, isStopping: isStopAsked }))
+      // The model not answering at all, twice running, is not worth a third round of tokens.
+      emptyRounds = stored === 0 ? emptyRounds + 1 : 0
+      if (isStopAsked || emptyRounds >= 2) {
+        state.phase = 'done'
+        state.isStopped = true
+        break
+      }
+    }
+  } catch {
+    state.phase = (state.translated ?? 0) > 0 ? 'done' : 'failed'
+    state.isStopped = true
+  } finally {
+    isTranslating = false
+    await update($, translation, () => ({ ...state, isStopping: false })).catch(() => undefined)
+  }
+}
+
+// What the pane says about a translation, in the pane's language.
+function translationLine(state: Translation, language: Language): string {
+  const words = WORDS[language]
+  const to = state.target === undefined ? '' : words.languageName[state.target]
+  if (state.phase === 'looking') return words.translateLooking
+  if (state.phase === 'none') return words.translateNone
+  if (state.phase === 'failed') return words.translateFailed
+  if (state.phase === 'running') {
+    return state.isStopping === true
+      ? words.translateStopping
+      : words.translateRunning(to, count(state.translated ?? 0), count(state.total ?? 0))
+  }
+  if (state.phase === 'done') {
+    return (
+      words.translateDone(to, count(state.translated ?? 0), count(state.input ?? 0), count(state.output ?? 0)) +
+      ((state.left ?? 0) > 0 ? words.translateLeft(count(state.left ?? 0)) : '') +
+      (state.isStopped === true ? words.translateStopped : '')
+    )
+  }
+
+  return ''
+}
+
+// One line per language that has something to translate into it: how much, and the expected cost.
+function offerLines(state: Translation, language: Language): { target: Language; text: string }[] {
+  const words = WORDS[language]
+  const lines: { target: Language; text: string }[] = []
+  for (const target of ['en', 'ko'] as const) {
+    const plan = state.plan?.[target]
+    if (plan === undefined || plan.sentences === 0) continue
+    const from = words.languageName[target === 'en' ? 'ko' : 'en']
+    lines.push({
+      target,
+      text: words.translateOffer(
+        from,
+        words.languageName[target],
+        count(plan.sentences),
+        count(plan.requests),
+        count(plan.input + plan.output),
+        config.model,
+      ),
+    })
+  }
+
+  return lines
+}
+
 async function explain($: EngineInterface, id: string, tool: string, input: unknown) {
   const [sessionId, cwd, at] = await Promise.all([$.session.id(), $.session.cwd(), $.clock.now()])
   let context: { role: string; text: string }[] = []
@@ -210,6 +407,8 @@ async function explain($: EngineInterface, id: string, tool: string, input: unkn
     text: answer.isAnswered ? answer.text : '',
     model: config.model,
     language,
+    // What writing it cost, so the record can say so exactly.
+    usage: answer.isAnswered ? answer.usage : undefined,
   })
   const changedAt = await $.clock.now()
   await put(
@@ -243,10 +442,19 @@ export const register: Register = (on, options) => {
       name: 'anthouse',
       description: words.commandDescription,
     })
+    await $.command.register({
+      name: 'anthouse-translate',
+      description: words.translateCommandDescription,
+    })
     await $.tool.register({
       name: 'check',
       description: words.toolDescription,
     })
+    // A run that was under way when the module was last loaded is gone with it.
+    isTranslating = false
+    await update($, translation, (state): Translation =>
+      state.phase === 'running' || state.phase === 'looking' ? { phase: 'idle' } : state,
+    )
 
     return next(e)
   })
@@ -305,6 +513,30 @@ export const register: Register = (on, options) => {
     await $.ui.open({ id: PANE, title: words.paneTitle })
 
     return { text: words.commandDone }
+  })
+
+  // Translating from the prompt line: with a language it starts, without one it
+  // only says what it would cost. The pane's button does the same.
+  on('command.run', { command: 'anthouse-translate' }, async ($, e) => {
+    const language = await settle($)
+    const words = WORDS[language]
+    const asked = (e.args ?? '').trim().toLowerCase().split(/\s+/)
+    const wanted = asked.find(isLanguage)
+    // "all": every session on record, for reading older sessions in the dashboard.
+    const isEverySession = asked.includes('all')
+    if (isTranslating) return { text: words.translateBusy }
+    if (wanted !== undefined) {
+      await $.ui.open({ id: PANE, title: words.paneTitle })
+      await startTranslation($, wanted, isEverySession)
+
+      return { text: words.translateCommandStarted(words.languageName[wanted]) }
+    }
+    const plan = await planTranslation($, isEverySession)
+    if (plan === null) return { text: words.translateFailed }
+    const lines = offerLines({ phase: 'offer', plan }, language).map(line => line.text)
+    if (lines.length === 0) return { text: words.translateNone }
+
+    return { text: [...lines, words.translateWhat, words.translateCommandHint].join('\n') }
   })
 
   // Read the verdict, pass it on untouched. Only a call the engine is about
@@ -371,16 +603,67 @@ export const register: Register = (on, options) => {
     // language it was explained in.
     const language: Language = config.language === 'auto' ? (heard ?? newest?.language ?? 'en') : config.language
     const frame = WORDS[language]
+    const turning = await read($, translation)
+    const telling = translationLine(turning, language)
 
     // Where the surface can draw vector art, the request is one drawing: a
     // sheet with the plain-words request, the flow as a connected timeline,
     // and what approving allows. Earlier requests stay real buttons below it.
     if (e.surface !== 'terminal') {
       const { Box, Text, Button, Svg } = $.ui.resolve(e)
+      const offers = turning.phase === 'offer' ? offerLines(turning, language) : []
+      // Translating is offered whatever the pane shows: the sentences are in the record, not here.
+      const translateButton =
+        turning.phase === 'running' ? (
+          turning.isStopping === true ? null : (
+            <Button
+              key="translate-stop"
+              plain
+              onPress={async () => {
+                isStopAsked = true
+                await update($, translation, state => ({ ...state, isStopping: true }))
+              }}
+            >
+              {frame.translateStop}
+            </Button>
+          )
+        ) : turning.phase === 'offer' || turning.phase === 'looking' ? null : (
+          <Button key="translate" plain onPress={() => offerTranslation($)}>
+            {frame.translate}
+          </Button>
+        )
+      const translateOffer =
+        turning.phase !== 'offer' ? null : (
+          <Box flexDirection="column" gap="sm">
+            {offers.map(offer => (
+              <Box key={offer.target} flexDirection="column">
+                <Text>{offer.text}</Text>
+                <Box flexDirection="row" gap={1}>
+                  <Button key={`translate-${offer.target}`} onPress={() => startTranslation($, offer.target)}>
+                    {frame.translateStart(frame.languageName[offer.target])}
+                  </Button>
+                </Box>
+              </Box>
+            ))}
+            <Text dimColor size="caption">
+              {frame.translateWhat} {frame.translateEvery}
+            </Text>
+            <Box flexDirection="row" gap={1}>
+              <Button key="translate-close" plain onPress={() => update($, translation, () => ({ phase: 'idle' as const }))}>
+                {frame.translateClose}
+              </Button>
+            </Box>
+          </Box>
+        )
       if (newest === undefined || shown === undefined) {
         return (
-          <Box flexDirection="column" padding="sm">
+          <Box flexDirection="column" padding="sm" gap="sm">
             <Text dimColor>{frame.empty}</Text>
+            <Box flexDirection="row" gap={1} alignItems="center">
+              {translateButton}
+            </Box>
+            {translateOffer}
+            {telling !== '' && <Text dimColor>{telling}</Text>}
           </Box>
         )
       }
@@ -427,8 +710,11 @@ export const register: Register = (on, options) => {
             <Button key="dashboard" onPress={() => openDashboard($, shown.id, language)}>
               {frame.dashboard}
             </Button>
+            {translateButton}
           </Box>
           {said !== '' && <Text dimColor>{said}</Text>}
+          {translateOffer}
+          {telling !== '' && <Text dimColor>{telling}</Text>}
         </Box>
       )
     }
@@ -440,6 +726,7 @@ export const register: Register = (on, options) => {
       return (
         <Box flexDirection="column" padding="sm">
           <Text dimColor>{frame.empty}</Text>
+          {telling !== '' && <Text dimColor>{telling}</Text>}
         </Box>
       )
     }
@@ -518,6 +805,8 @@ export const register: Register = (on, options) => {
             )}
           </Box>
         )}
+
+        {telling !== '' && <Text dimColor>{telling}</Text>}
 
         {others.length > 0 && (
           <Box flexDirection="column">

@@ -303,4 +303,24 @@ test('"approving changes nothing" is recognised in either language', () => {
   assert.equal(changesNothing('src/payments/refund.py 파일이 바뀝니다'), false);
   assert.equal(changesNothing('Changes src/payments/refund.py'), false);
   assert.equal(changesNothing(undefined), false);
+  // The phrase alone does not earn the green check when the request was seen to change something.
+  assert.equal(changesNothing('Nothing changes', [{ op: 'read' }, { op: 'exec' }]), true);
+  assert.equal(changesNothing('Nothing changes', [{ op: 'read' }, { op: 'write' }]), false);
+  assert.equal(changesNothing('바뀌는 것 없음', [{ op: 'network' }]), false);
+  assert.equal(changesNothing('바뀌는 것 없음', [{ op: 'delete' }]), false);
+});
+
+test('what was only seen while a command ran is told apart from what its text showed', () => {
+  setLang('en');
+  const seen = (op, kind, platform, verdict = 'out_of_scope', reason = 'os_unlisted') => ({
+    source: 'os', op, kind, platform, verdict, reason, target: 'x', root: kind === 'host' ? 'network' : 'command', rel: 'x',
+  });
+  assert.equal(describe(seen('exec', 'command', 'linux')).text, 'Started a program the command did not show');
+  assert.equal(describe(seen('exec', 'command', 'windows')).text, 'Started a Windows program the command did not show');
+  assert.equal(describe(seen('network', 'host', 'linux')).text, 'Connected to a place the command did not show');
+  assert.equal(describeNote(seen('read', 'path', 'linux')), 'Read not in the command');
+  // With no explanation at all, the usual "unexplained" wording stands.
+  assert.equal(describe(seen('exec', 'command', 'windows', 'unexplained', 'no_intent')).text, 'Ran a command with no explanation');
+  setLang('ko');
+  assert.equal(describe(seen('exec', 'command', 'windows')).text, '명령에 보이지 않던 Windows 프로그램을 실행했습니다');
 });
