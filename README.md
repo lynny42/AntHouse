@@ -160,9 +160,11 @@ judged, what the measurement found and fixed, and the limits are in
   command and part of the recent conversation are sent to the model so it can write the explanation. When you
   ask for a translation, explanation sentences already stored (and already masked) are sent to the model. With
   neither, nothing is sent anywhere.
-- **Those two are also where tokens are spent.** One explanation costs about 4,300 input and 620 output tokens
-  (estimated from character counts); from now on the count the model reports is recorded and shown in the
-  analyst view. A translation shows its estimate before it starts and what it really used when it ends.
+- **Those two are also where tokens are spent.** One explanation costs about 5,200 input and 640 output tokens
+  (the average real use of 11 explanations on the author's machine; input ranged from 4,460 to 6,363). The count
+  the model reports is recorded for each explanation and shown in the analyst view. A translation shows its
+  estimate before it starts and what it really used when it ends. The estimate was checked against 6 real
+  requests (168 sentences): the input came within 5%.
 
 ## How actions are judged
 

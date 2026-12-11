@@ -155,7 +155,7 @@ def test_long_sessions_are_asked_for_in_bounded_requests():
     for batch in rounds:
         assert len(batch) <= translate.BATCH_ITEMS
         assert sum(translate.tokens(t) + 8 for t in batch) <= translate.BATCH_TOKENS
-    estimate = translate.estimate(texts)
+    estimate = translate.estimate(texts, "en")
     assert estimate["sentences"] == 400 and estimate["requests"] >= 20
     assert explain.NOTHING_CHANGES["ko"] == "바뀌는 것 없음"
 
@@ -165,3 +165,18 @@ def test_a_translation_is_masked_like_anything_else_that_is_stored():
     answer = json.dumps([{"n": 1, "text": "Deploys with the token ghp_" + "a1B2" * 9 + " passed in the environment"}])
     kept = translate.parse(answer, [source], "en")[source]
     assert "ghp_" not in kept and "***" in kept
+
+
+def test_an_answer_cut_off_part_way_still_gives_the_entries_it_finished():
+    texts = ["환불 금액을 계산합니다", "테스트를 실행합니다", "설정 파일을 읽습니다"]
+    whole = json.dumps([{"n": 1, "text": 'Computes the "refund" amount'}, {"n": 2, "text": "Runs the tests"}, {"n": 3, "text": "Reads the settings file"}])
+    cut = whole[: whole.index("Reads the") + 6]
+    kept = translate.parse(cut, texts, "en")
+    assert kept == {texts[0]: 'Computes the "refund" amount', texts[1]: "Runs the tests"}
+
+
+def test_the_estimate_expects_a_shorter_answer_in_english_and_a_longer_one_in_korean():
+    korean, english = ["환불 금액이 어디서 계산되는지 찾기 위해"] * 20, ["To find where the refund amount is computed"] * 20
+    to_english, to_korean = translate.estimate(korean, "en"), translate.estimate(english, "ko")
+    assert to_english["output"] < to_english["input"]
+    assert to_korean["output"] > sum(translate.tokens(text) + 8 for text in english)
